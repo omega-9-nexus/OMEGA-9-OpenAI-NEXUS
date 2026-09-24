@@ -1,1 +1,42 @@
+export { getFunctionToolApprovalInput } from './functionToolApproval';
+export { getModelVisibleSessionItems } from '../runner/sessionItems';
 export { formatInlineData, getInlineMediaType } from './inlineData';
+export {
+  attachModelFailureUsage,
+  reportModelFailureUsage,
+  recordToolUsage,
+} from '../runner/usageTracking';
+export {
+  assertValidCompactionItems,
+  CompactionItemValidationError,
+} from '../runner/items';
+export { normalizeToolAllowedCallers } from './toolCallers';
+export { snapshotRawUsage } from './rawUsage';
+export { snapshotTestingValue } from './testingSnapshot';
+export {
+  prepareFunctionToolInput,
+  setFunctionToolPreparedInput,
+  type FunctionToolPreparedInput,
+  hasDynamicFunctionToolApprovalPolicy,
+  hasInspectableFunctionToolArguments,
+} from '../tool';
+export {
+  getSafeErrorType,
+  logModelActionError,
+  logModelAndToolActionDebug,
+  logModelAndToolActionError,
+  logModelAndToolActionWarning,
+  logToolActionDebug,
+  logToolActionError,
+  logToolActionWarning,
+} from '../logger';
+export {
+  getBoundToolInvocationRejectionMessage,
+  getHostedMcpApprovalToolName,
+  getToolInvocationApproval,
+  getToolInvocationRejectionMessage,
+  validateHandoffToolInvocation,
+  validateToolInvocationApproval,
+  validateToolInvocationName,
+} from '../toolInvocation';
+export { getAgentToolParentRunConfigFromDetails } from '../agentToolRunConfig';

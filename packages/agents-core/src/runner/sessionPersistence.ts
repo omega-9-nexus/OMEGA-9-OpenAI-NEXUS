@@ -1,35 +1,1076 @@
 import { UserError } from '../errors';
 import {
   isOpenAIResponsesCompactionAwareSession,
+  isOpenAIResponsesCompactionOwnershipAwareSession,
+  isRunContextAwareSession,
+  isSessionHistoryTransactionAwareSession,
+  type OpenAIResponsesCompactionArgs,
+  type OpenAIResponsesCompactionResult,
+  type OpenAIResponsesCompactionAwareSession,
   type Session,
+  type SessionHistoryTransaction,
   type SessionInputCallback,
 } from '../memory/session';
 import { RunResult, StreamedRunResult } from '../result';
-import { RunState } from '../runState';
+import {
+  assertPendingSessionWriteOwnership,
+  capturePendingSessionWriteTerminalFinalization,
+  clearPendingSessionWriteTerminalProducer,
+  getPendingSessionWriteAppendItems,
+  RunState,
+  type PendingSessionWrite,
+} from '../runState';
+import type { RunContext } from '../runContext';
 import { RunItem } from '../items';
 import { AgentInputItem } from '../types';
+import { ModelItem } from '../types/protocol';
 import { Usage } from '../usage';
-import { encodeUint8ArrayToBase64 } from '../utils/base64';
-import { toUint8ArrayFromBinary } from '../utils/binary';
 import {
+  assertValidCompactionItems,
   buildAgentInputPool,
+  deduplicateAgentInputItemsPreferringLatest,
   dropOrphanToolCalls,
   extractOutputItemsFromRunItems,
   toAgentInputList,
   getAgentInputItemKey,
   removeAgentInputFromPool,
   stripReasoningItemIdForPolicy,
+  trimToLatestCompaction,
   type ReasoningItemIdPolicy,
 } from './items';
-import logger from '../logger';
+import logger, { logModelAndToolActionWarning } from '../logger';
+import {
+  consumeModelFailureUsage,
+  getRunStateUsageRecorder,
+} from './usageTracking';
+import {
+  buildRunItemPersistencePlan as buildCanonicalRunItemPersistencePlan,
+  getBlockedOutputSessionSnapshotRunItems,
+  hasBlockedOutputExecutionEffect,
+  hasPendingApprovedToolInputCompaction,
+  hasTerminalToolOutputSource,
+  selectRunItemIndexesForBlockedOutput,
+  type RunItemPersistencePlan,
+} from './blockedOutputPersistence';
+import {
+  agentItemRangeMatches,
+  normalizeItemsForSessionPersistence,
+  sessionItemArraysMatch,
+} from './sessionItems';
+
+export { selectRunItemIndexesForBlockedOutput } from './blockedOutputPersistence';
 
 export type PreparedInputWithSessionResult = {
   preparedInput: string | AgentInputItem[];
   sessionItems?: AgentInputItem[];
 };
 
+export type SessionPersistenceOptions = {
+  runCompaction?: boolean;
+  compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'];
+  outputBlocked?: boolean;
+  additionalRunItems?: RunItem[];
+  /** @internal Evidence captured before resuming approved tool work. */
+  resumedSessionWritePreparation?: ResumedSessionWritePreparation;
+  /** @internal Publish the exact checkpoint without starting Session I/O. */
+  deferResumedSessionWrite?: boolean;
+};
+
+export type ResumedSessionWritePreparation = {
+  readonly session: Session;
+  readonly state: RunState<any, any>;
+  readonly sessionId: string;
+  readonly reasoningItemIdPolicy: ReasoningItemIdPolicy;
+  handoffInput?: PendingSessionWrite['handoffInput'];
+};
+
+const SESSION_LIMIT_UNSET = Symbol('sessionLimitUnset');
+
+export type SessionCompactionState = {
+  session: Session;
+  ownership: object | null;
+  modelExchange?: Parameters<
+    OpenAIResponsesCompactionAwareSession['runCompaction']
+  >[3];
+};
+
+// Ownership survives same-live resume, but never RunState serialization or a different session.
+const sessionCompactionStates = new WeakMap<
+  RunState<any, any>,
+  SessionCompactionState
+>();
+
+export function getSessionCompactionState(
+  session: Session | undefined,
+  state?: RunState<any, any>,
+): SessionCompactionState | undefined {
+  if (!isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
+    return undefined;
+  }
+  const existing = state && sessionCompactionStates.get(state);
+  if (existing?.session === session) {
+    return existing;
+  }
+  const binding = { session, ownership: null };
+  if (state) {
+    sessionCompactionStates.set(state, binding);
+  }
+  return binding;
+}
+
+export function bindSessionCompactionState(
+  state: RunState<any, any>,
+  binding: SessionCompactionState | undefined,
+): void {
+  if (binding) {
+    sessionCompactionStates.set(state, binding);
+  }
+}
+
+/** Capture final input now, but authorize compaction only after the response succeeds. */
+export function prepareSessionCompactionExchange(
+  session: Session | undefined,
+  state: RunState<any, any>,
+  input: AgentInputItem[],
+): (output: AgentInputItem[], responseId?: string) => void {
+  const binding = getSessionCompactionState(session, state);
+  if (!binding) {
+    return () => {};
+  }
+  binding.modelExchange = undefined;
+  const snapshot = structuredClone(input);
+  const reasoningItemIdPolicy = state._reasoningItemIdPolicy;
+  return (output, responseId) => {
+    binding.modelExchange = {
+      items: [...snapshot, ...structuredClone(output)],
+      responseId,
+      reasoningItemIdPolicy,
+    };
+  };
+}
+
+async function getSessionItems(
+  session: Session,
+  runContext: RunContext<any> | undefined,
+  limit: number | typeof SESSION_LIMIT_UNSET = SESSION_LIMIT_UNSET,
+): Promise<AgentInputItem[]> {
+  if (runContext && isRunContextAwareSession(session)) {
+    return session.getItems(
+      limit === SESSION_LIMIT_UNSET ? undefined : limit,
+      runContext,
+    );
+  }
+  return limit === SESSION_LIMIT_UNSET
+    ? session.getItems()
+    : session.getItems(limit);
+}
+
+async function addSessionItems(
+  session: Session,
+  items: AgentInputItem[],
+  runContext: RunContext<any> | undefined,
+  compactionState?: SessionCompactionState,
+): Promise<void> {
+  if (isOpenAIResponsesCompactionOwnershipAwareSession(session)) {
+    await session.addItemsWithCompactionOwnership(
+      items,
+      compactionState?.session === session ? compactionState.ownership : null,
+      runContext,
+    );
+    return;
+  }
+  if (runContext && isRunContextAwareSession(session)) {
+    await session.addItems(items, runContext);
+    return;
+  }
+  await session.addItems(items);
+}
+
+async function clearSession(
+  session: Session,
+  runContext: RunContext<any> | undefined,
+): Promise<void> {
+  if (runContext && isRunContextAwareSession(session)) {
+    await session.clearSession(runContext);
+    return;
+  }
+  await session.clearSession();
+}
+
+function canonicalizeSessionHistoryTransaction(
+  transaction: SessionHistoryTransaction,
+): SessionHistoryTransaction {
+  let decoded: unknown;
+  try {
+    const encoded = JSON.stringify(transaction);
+    if (encoded === undefined) {
+      throw new Error('Missing JSON transaction.');
+    }
+    decoded = JSON.parse(encoded);
+  } catch {
+    throw new UserError(
+      'Session history transaction cannot be represented in durable RunState JSON.',
+    );
+  }
+  if (!decoded || typeof decoded !== 'object') {
+    throw new UserError('Session history transaction is invalid.');
+  }
+  const record = decoded as Record<string, unknown>;
+  const parseItems = (value: unknown): AgentInputItem[] => {
+    if (!Array.isArray(value)) {
+      throw new UserError('Session history transaction items are invalid.');
+    }
+    return value.map((item) => ModelItem.parse(item) as AgentInputItem);
+  };
+  if (record.type === 'append_items') {
+    return {
+      type: record.type,
+      items: parseItems(record.items),
+    };
+  }
+  if (record.type === 'replace_suffix') {
+    return {
+      type: record.type,
+      expectedSuffix: parseItems(record.expectedSuffix),
+      replacement: parseItems(record.replacement),
+    };
+  }
+  throw new UserError('Session history transaction is invalid.');
+}
+
+function getRunItemIndexesForPendingTransaction(
+  state: RunState<any, any>,
+  runItems: RunItem[],
+): number[] {
+  const indexes = runItems.map((item) => state._generatedItems.indexOf(item));
+  if (
+    indexes.some((index) => index < 0) ||
+    new Set(indexes).size !== indexes.length
+  ) {
+    throw new UserError(
+      'Session history transaction run items do not belong to the current RunState.',
+    );
+  }
+  return indexes;
+}
+
+function getSessionHistoryTransactionOperationId(
+  state: RunState<any, any>,
+  transactionKind: 'blocked_append' | 'accepted_replace',
+  alreadyPersistedCount: number,
+  persistedItemCount: number,
+): string {
+  return [
+    state._sessionHistoryTransactionId,
+    state._currentTurn,
+    transactionKind,
+    alreadyPersistedCount,
+    persistedItemCount,
+  ].join(':');
+}
+
+function buildPendingSessionHistoryTransaction(
+  state: RunState<any, any>,
+): SessionHistoryTransaction {
+  const pending = state._pendingSessionHistoryTransaction;
+  if (!pending) {
+    throw new UserError('Session history transaction state is missing.');
+  }
+  const reasoningItemIdPolicy = state._currentTurnSessionReasoningItemIdPolicy;
+  if (reasoningItemIdPolicy === undefined) {
+    throw new UserError(
+      'Session history transaction reasoning-item policy is missing.',
+    );
+  }
+  const runItems = pending.runItemIndexes.map(
+    (index) => state._generatedItems[index]!,
+  );
+  const replacementItems = pending.replaceRunItemIndexes.map(
+    (index) => state._generatedItems[index]!,
+  );
+  const items = normalizeItemsForSessionPersistence([
+    ...(state._currentTurnSessionHistoryTransactionInputItems ?? []),
+    ...extractOutputItemsFromRunItems(runItems, reasoningItemIdPolicy),
+  ]);
+  if (pending.transactionKind === 'blocked_append') {
+    if (items.length === 0) {
+      throw new UserError(
+        'Pending blocked session history transaction cannot be empty.',
+      );
+    }
+    return canonicalizeSessionHistoryTransaction({
+      type: 'append_items',
+      items,
+    });
+  }
+
+  const expectedSuffix = normalizeItemsForSessionPersistence(
+    extractOutputItemsFromRunItems(replacementItems, reasoningItemIdPolicy),
+  );
+  if (expectedSuffix.length === 0 || items.length === 0) {
+    throw new UserError(
+      'Pending accepted session history transaction requires a non-empty suffix and replacement.',
+    );
+  }
+  return canonicalizeSessionHistoryTransaction({
+    type: 'replace_suffix',
+    expectedSuffix,
+    replacement: items,
+  });
+}
+
+function getEffectiveSessionReasoningItemIdPolicy(
+  session: Session,
+  state: RunState<any, any>,
+): ReasoningItemIdPolicy {
+  return session.preserveReasoningItemIdsForPersistence?.() === true
+    ? 'preserve'
+    : (state._reasoningItemIdPolicy ?? 'preserve');
+}
+
+function getComparableSessionItems(
+  session: Session,
+  items: AgentInputItem[],
+): AgentInputItem[] {
+  const detachedItems = structuredClone(items);
+  return structuredClone(
+    session.prepareHistoryItemsForPersistenceComparison?.(detachedItems) ??
+      detachedItems,
+  );
+}
+
+export async function prepareResumedSessionWrite(
+  session: Session,
+  state: RunState<any, any>,
+): Promise<ResumedSessionWritePreparation> {
+  if (state._pendingSessionWrite !== undefined) {
+    throw new UserError(
+      'A pending Session write must be reconciled before another append is prepared.',
+    );
+  }
+  if (!state._resumedSessionWriteInProgress) {
+    throw new UserError(
+      'A resumed Session append requires exclusive ownership of its RunState.',
+    );
+  }
+  if (state._currentStep?.type !== 'next_step_interruption') {
+    throw new UserError(
+      'Only interrupted tool work can prepare a resumed Session append.',
+    );
+  }
+
+  const sessionId = await session.getSessionId();
+  if (sessionId.length === 0) {
+    throw new UserError(
+      'Cannot prepare a Session append without a session ID.',
+    );
+  }
+  return {
+    session,
+    state,
+    sessionId,
+    reasoningItemIdPolicy: getEffectiveSessionReasoningItemIdPolicy(
+      session,
+      state,
+    ),
+  };
+}
+
+export function acquireResumedSessionWriteOperation(
+  state: RunState<any, any>,
+): () => void {
+  if (state._resumedSessionWriteInProgress) {
+    throw new UserError(
+      'The same RunState cannot resume or reconcile a Session write concurrently.',
+    );
+  }
+  state._resumedSessionWriteInProgress = true;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      state._resumedSessionWriteInProgress = false;
+    }
+  };
+}
+
+function checkpointPreparedResumedSessionWrite(options: {
+  session: Session;
+  state: RunState<any, any>;
+  preparation: ResumedSessionWritePreparation;
+  items: AgentInputItem[];
+  alreadyPersistedCount: number;
+  persistedItemCount: number;
+  reasoningItemIdPolicy: ReasoningItemIdPolicy;
+}): Extract<PendingSessionWrite, { phase: 'prepared' }> {
+  const {
+    session,
+    state,
+    preparation,
+    items,
+    alreadyPersistedCount,
+    persistedItemCount,
+    reasoningItemIdPolicy,
+  } = options;
+  if (!state._resumedSessionWriteInProgress) {
+    throw new UserError(
+      'A resumed Session append requires exclusive ownership of its RunState.',
+    );
+  }
+  if (preparation.session !== session || preparation.state !== state) {
+    throw new UserError(
+      'Resumed Session write preparation belongs to a different runtime operation.',
+    );
+  }
+  if (
+    state._pendingSessionWrite !== undefined ||
+    state._generatedItems.length !== persistedItemCount ||
+    persistedItemCount <= alreadyPersistedCount ||
+    items.length === 0 ||
+    preparation.reasoningItemIdPolicy !== reasoningItemIdPolicy
+  ) {
+    throw new UserError('Resumed Session write preparation is stale.');
+  }
+  if (
+    state._currentStep?.type !== 'next_step_run_again' &&
+    state._currentStep?.type !== 'next_step_interruption' &&
+    !hasTerminalToolOutputSource(state)
+  ) {
+    throw new UserError(
+      'Only resumed tool work awaiting another model turn, approval, or terminal tool finalization can checkpoint a Session append.',
+    );
+  }
+  const pendingItems = {
+    sessionId: preparation.sessionId,
+    alreadyPersistedCount,
+    persistedItemCount,
+    reasoningItemIdPolicy,
+  };
+  const reconstructedItems = getPendingSessionWriteAppendItems(
+    state,
+    pendingItems,
+  );
+  if (
+    reconstructedItems.length !== items.length ||
+    !agentItemRangeMatches(reconstructedItems, items, 0)
+  ) {
+    throw new UserError(
+      'Resumed Session write items do not match their canonical RunState owners.',
+    );
+  }
+  const pending: Extract<PendingSessionWrite, { phase: 'prepared' }> = {
+    phase: 'prepared',
+    ...pendingItems,
+    handoffInput: preparation.handoffInput,
+    terminalToolFinalization:
+      capturePendingSessionWriteTerminalFinalization(state),
+  };
+  state._pendingSessionWrite = structuredClone(pending);
+  assertPendingSessionWriteOwnership(state, pending);
+  return pending;
+}
+
+function promotePreparedSessionWrite(
+  session: Session,
+  state: RunState<any, any>,
+  storedItems: AgentInputItem[],
+): Extract<PendingSessionWrite, { phase: 'append_ready' }> {
+  const pending = state._pendingSessionWrite;
+  if (pending?.phase !== 'prepared') {
+    throw new UserError('Prepared Session write state is missing.');
+  }
+  assertPendingSessionWriteOwnership(state, pending);
+  const appendItems = getPendingSessionWriteAppendItems(state, pending);
+  const beforeItems = getComparableSessionItems(session, storedItems);
+  const comparableAppendItems = getComparableSessionItems(session, appendItems);
+  const combinedItems = getComparableSessionItems(session, [
+    ...storedItems,
+    ...appendItems,
+  ]);
+  const expectedCombinedItems = [...beforeItems, ...comparableAppendItems];
+  if (
+    beforeItems.length !== storedItems.length ||
+    comparableAppendItems.length !== appendItems.length ||
+    combinedItems.length !== storedItems.length + appendItems.length
+  ) {
+    throw new UserError(
+      'Session persistence comparison must preserve stored item boundaries.',
+    );
+  }
+  if (!sessionItemArraysMatch(combinedItems, expectedCombinedItems)) {
+    throw new UserError(
+      'Session history changed before a prepared resumed write could be completed safely.',
+    );
+  }
+  const appendReady: Extract<PendingSessionWrite, { phase: 'append_ready' }> = {
+    ...pending,
+    phase: 'append_ready',
+    beforeItems,
+    comparableAppendItems,
+  };
+  state._pendingSessionWrite = structuredClone(appendReady);
+  assertPendingSessionWriteOwnership(state, appendReady);
+  return appendReady;
+}
+
+async function appendPreparedResumedSessionWrite(options: {
+  session: Session;
+  state: RunState<any, any>;
+  preparation: ResumedSessionWritePreparation;
+}): Promise<void> {
+  const { session, state, preparation } = options;
+  const sessionId = await session.getSessionId();
+  if (sessionId !== preparation.sessionId) {
+    throw new UserError(
+      'A prepared Session write belongs to a different session and cannot be resumed safely.',
+    );
+  }
+  const storedItems = await getSessionItems(session, state._context);
+  const pending = promotePreparedSessionWrite(session, state, storedItems);
+  await addSessionItems(
+    session,
+    getPendingSessionWriteAppendItems(state, pending),
+    state._context,
+    getSessionCompactionState(session, state),
+  );
+}
+
+export async function reconcilePendingSessionWriteBeforeRun(
+  session: Session | undefined,
+  state: RunState<any, any>,
+  options: {
+    serverManagesConversation: boolean;
+    operationAlreadyOwned?: boolean;
+  },
+): Promise<boolean> {
+  const pending = state._pendingSessionWrite;
+  if (pending === undefined) {
+    return false;
+  }
+  if (
+    options.operationAlreadyOwned === true &&
+    !state._resumedSessionWriteInProgress
+  ) {
+    throw new UserError(
+      'Pending Session write reconciliation lost exclusive RunState ownership.',
+    );
+  }
+  const releaseOperation =
+    options.operationAlreadyOwned === true
+      ? undefined
+      : acquireResumedSessionWriteOperation(state);
+  try {
+    assertPendingSessionWriteOwnership(state, pending);
+    if (options.serverManagesConversation || session === undefined) {
+      throw new UserError(
+        'A pending Session write requires the same ordinary local Session to resume safely.',
+      );
+    }
+    if (pending.phase === 'compaction_pending') {
+      await completePendingApprovedToolInputCompaction(session, state);
+      return true;
+    }
+    if (
+      getEffectiveSessionReasoningItemIdPolicy(session, state) !==
+      pending.reasoningItemIdPolicy
+    ) {
+      throw new UserError(
+        'Session persistence policy changed while a resumed write was pending.',
+      );
+    }
+    if (
+      state._currentTurnSessionHistoryTransactionSessionId !== undefined &&
+      !isSessionHistoryTransactionAwareSession(session)
+    ) {
+      throw new UserError(
+        'A pending transaction-aware Session write requires the same transaction-aware local Session to resume safely.',
+      );
+    }
+    const appendItems = getPendingSessionWriteAppendItems(state, pending);
+    if (pending.phase === 'append_ready') {
+      const comparableAppendItems = getComparableSessionItems(
+        session,
+        appendItems,
+      );
+      if (
+        pending.comparableAppendItems.length !== appendItems.length ||
+        comparableAppendItems.length !== appendItems.length ||
+        !sessionItemArraysMatch(
+          comparableAppendItems,
+          pending.comparableAppendItems,
+        )
+      ) {
+        throw new UserError(
+          'RunState pending Session write comparison evidence does not match the runtime Session.',
+        );
+      }
+    }
+    const sessionId = await session.getSessionId();
+    if (sessionId !== pending.sessionId) {
+      throw new UserError(
+        'A pending Session write belongs to a different session and cannot be resumed safely.',
+      );
+    }
+
+    const storedItems = await getSessionItems(session, state._context);
+    const currentItems = getComparableSessionItems(session, storedItems);
+    if (currentItems.length !== storedItems.length) {
+      throw new UserError(
+        'Session persistence comparison must preserve stored item boundaries.',
+      );
+    }
+    const appendReady =
+      pending.phase === 'prepared'
+        ? promotePreparedSessionWrite(session, state, storedItems)
+        : pending;
+    const expectedAfterItems = [
+      ...appendReady.beforeItems,
+      ...appendReady.comparableAppendItems,
+    ];
+    if (sessionItemArraysMatch(currentItems, appendReady.beforeItems)) {
+      await addSessionItems(
+        session,
+        appendItems,
+        state._context,
+        getSessionCompactionState(session, state),
+      );
+    } else if (!sessionItemArraysMatch(currentItems, expectedAfterItems)) {
+      throw new UserError(
+        'Session history changed while a resumed write was unacknowledged and cannot be reconciled safely.',
+      );
+    }
+
+    commitSessionPersistenceState({
+      state,
+      persistedItemCount: pending.persistedItemCount,
+      deferredRunItemIndexes: [],
+    });
+    markPendingApprovedToolInputCompaction(state);
+    await completePendingApprovedToolInputCompaction(session, state);
+    return true;
+  } finally {
+    releaseOperation?.();
+  }
+}
+
+export function selectRunItemsForBlockedOutput(
+  items: RunItem[],
+  unpersistedStartIndex = 0,
+): RunItem[] {
+  return selectRunItemIndexesForBlockedOutput(items, unpersistedStartIndex).map(
+    (index) => items[index]!,
+  );
+}
+
+export function canPersistBlockedOutputToSession(
+  session: Session | undefined,
+  state: RunState<any, any>,
+): boolean {
+  return (
+    isSessionHistoryTransactionAwareSession(session) &&
+    selectRunItemIndexesForBlockedOutput(
+      state._generatedItems,
+      state._currentTurnPersistedItemCount,
+    ).length > 0
+  );
+}
+
+export async function prepareSessionHistoryTransactionsForRun(
+  session: Session | undefined,
+  state: RunState<any, any>,
+  options: { serverManagesConversation: boolean },
+): Promise<void> {
+  const boundSessionId = state._currentTurnSessionHistoryTransactionSessionId;
+  const hasTransactionAuthority =
+    boundSessionId !== undefined ||
+    state._pendingSessionHistoryTransaction !== undefined ||
+    state._currentTurnDeferredSessionItemIndexes.size > 0;
+
+  if (
+    hasTransactionAuthority &&
+    state._pendingLegacyCompactionSessionItems !== undefined
+  ) {
+    throw new UserError(
+      'RunState cannot combine legacy compaction reconciliation with output guardrail transaction authority.',
+    );
+  }
+  if (!hasTransactionAuthority) {
+    await reconcileLegacyCompactionSessionBeforeResume(session, state);
+  }
+
+  if (
+    options.serverManagesConversation ||
+    !isSessionHistoryTransactionAwareSession(session)
+  ) {
+    if (hasTransactionAuthority) {
+      throw new UserError(
+        'Output guardrail session persistence must resume with the same transaction-aware local session.',
+      );
+    }
+    return;
+  }
+
+  const sessionId = await session.getSessionId();
+  if (boundSessionId !== undefined && boundSessionId !== sessionId) {
+    throw new UserError(
+      'Output guardrail session persistence belongs to a different session and cannot be resumed safely.',
+    );
+  }
+  state._currentTurnSessionHistoryTransactionSessionId = sessionId;
+  state._currentTurnSessionReasoningItemIdPolicy ??=
+    getEffectiveSessionReasoningItemIdPolicy(session, state);
+  state._currentTurnSessionHistoryTransactionInputItems ??= [];
+  await flushPendingSessionHistoryTransaction(session, state);
+  await assertBlockedSessionSuffixMatches(session, state);
+}
+
+export function captureSessionHistoryTransactionInputItems(
+  session: Session | undefined,
+  state: RunState<any, any>,
+  items: AgentInputItem[] | undefined,
+): void {
+  if (session === undefined) {
+    state._currentTurnSessionHistoryTransactionInputItems =
+      normalizeItemsForSessionPersistence(items ?? []);
+    return;
+  }
+  if (!isSessionHistoryTransactionAwareSession(session)) {
+    return;
+  }
+  if (state._currentTurnSessionHistoryTransactionSessionId === undefined) {
+    return;
+  }
+  state._currentTurnSessionHistoryTransactionInputItems =
+    normalizeItemsForSessionPersistence(items ?? []);
+}
+
+export function markSessionHistoryTransactionInputPersisted(
+  state: RunState<any, any>,
+): void {
+  if (state._currentTurnSessionHistoryTransactionInputItems !== undefined) {
+    state._currentTurnSessionHistoryTransactionInputItems = [];
+  }
+}
+
+export function releaseUnusedSessionHistoryTransactionBinding(
+  state: RunState<any, any>,
+): void {
+  if (
+    state._pendingSessionHistoryTransaction !== undefined ||
+    state._currentTurnBlockedSessionStartIndex !== undefined ||
+    state._currentTurnDeferredSessionItemIndexes.size > 0 ||
+    hasBlockedOutputExecutionEffect(
+      state._generatedItems,
+      state._currentTurnPersistedItemCount,
+    )
+  ) {
+    return;
+  }
+  clearSessionHistoryTransactionBinding(state);
+}
+
+export function releaseProvisionalSessionHistoryTransactionBinding(
+  state: RunState<any, any>,
+  provisionalSessionId: string | undefined,
+  portableInputItems: AgentInputItem[] | undefined,
+): void {
+  if (
+    provisionalSessionId === undefined ||
+    state._currentTurnSessionHistoryTransactionSessionId !==
+      provisionalSessionId ||
+    state._pendingSessionHistoryTransaction !== undefined ||
+    state._currentTurnBlockedSessionStartIndex !== undefined ||
+    state._currentTurnDeferredSessionItemIndexes.size > 0
+  ) {
+    return;
+  }
+  clearSessionHistoryTransactionBinding(state);
+  state._currentTurnSessionHistoryTransactionInputItems = portableInputItems;
+}
+
+function clearSessionHistoryTransactionBinding(
+  state: RunState<any, any>,
+): void {
+  state._currentTurnSessionHistoryTransactionSessionId = undefined;
+  state._currentTurnSessionReasoningItemIdPolicy = undefined;
+  state._currentTurnSessionHistoryTransactionInputItems = undefined;
+  state._currentTurnSessionHistoryTransactionCanReplaceAcceptedOutput =
+    undefined;
+}
+
+function commitSessionPersistenceState(options: {
+  state: RunState<any, any>;
+  persistedItemCount: number;
+  deferredRunItemIndexes: readonly number[];
+}): void {
+  const { state, persistedItemCount, deferredRunItemIndexes } = options;
+  state._currentTurnPersistedItemCount = persistedItemCount;
+  if (state._currentTurnSessionWriteCompactedItemCount !== persistedItemCount) {
+    state._currentTurnSessionWriteCompactedItemCount = undefined;
+  }
+  state._currentTurnDeferredSessionItemIndexes = new Set(
+    deferredRunItemIndexes,
+  );
+  if (deferredRunItemIndexes.length === 0) {
+    state._currentTurnBlockedSessionStartIndex = undefined;
+    clearSessionHistoryTransactionBinding(state);
+  }
+}
+
+function markPendingApprovedToolInputCompaction(
+  state: RunState<any, any>,
+): void {
+  const pending = state._pendingSessionWrite;
+  if (pending?.phase !== 'append_ready') {
+    throw new UserError(
+      'A settled resumed Session append is missing its compaction authority.',
+    );
+  }
+  const {
+    beforeItems: _beforeItems,
+    comparableAppendItems: _comparableAppendItems,
+    ...ownedCompaction
+  } = pending;
+  state._currentTurnSessionWriteCompactedItemCount = undefined;
+  state._pendingSessionWrite = {
+    ...ownedCompaction,
+    phase: 'compaction_pending',
+  };
+  assertPendingSessionWriteOwnership(state, state._pendingSessionWrite);
+}
+
+function commitApprovedToolInputCompaction(
+  state: RunState<any, any>,
+  persistedItemCount: number,
+): void {
+  const handoffInput = state._pendingSessionWrite?.handoffInput;
+  if (handoffInput) {
+    const input = state._deserializeHandoffInput(handoffInput);
+    state._originalInput = input.originalInput;
+    state._replaceGeneratedItems(input.generatedItems);
+    state._currentTurnPersistedItemCount = input.generatedItems.length;
+  }
+  state._currentTurnSessionWriteCompactedItemCount = handoffInput
+    ? state._generatedItems.length
+    : persistedItemCount;
+  state._pendingSessionWrite = undefined;
+  clearPendingSessionWriteTerminalProducer(state);
+}
+
+async function completePendingApprovedToolInputCompaction(
+  session: Session,
+  state: RunState<any, any>,
+): Promise<void> {
+  const pending = state._pendingSessionWrite;
+  if (pending?.phase !== 'compaction_pending') {
+    throw new UserError('Pending Session compaction authority is missing.');
+  }
+  assertPendingSessionWriteOwnership(state, pending);
+  if (
+    getEffectiveSessionReasoningItemIdPolicy(session, state) !==
+    pending.reasoningItemIdPolicy
+  ) {
+    throw new UserError(
+      'Session persistence policy changed while compaction was pending.',
+    );
+  }
+  if ((await session.getSessionId()) !== pending.sessionId) {
+    throw new UserError(
+      'A pending Session compaction belongs to a different session and cannot be resumed safely.',
+    );
+  }
+  await runCompactionOnSession(session, undefined, state, 'input');
+  commitApprovedToolInputCompaction(state, pending.persistedItemCount);
+}
+
+async function assertBlockedSessionSuffixMatches(
+  session: Session,
+  state: RunState<any, any>,
+): Promise<void> {
+  const blockedStartIndex = state._currentTurnBlockedSessionStartIndex;
+  if (blockedStartIndex === undefined) {
+    return;
+  }
+  const canReplaceAcceptedOutput =
+    state._currentTurnSessionHistoryTransactionCanReplaceAcceptedOutput;
+  if (canReplaceAcceptedOutput !== true) {
+    throw new UserError(
+      'Accepted output cannot replace a sparse session suffix created from a serialized final step. Start a new run from the persisted session history.',
+    );
+  }
+  const reasoningItemIdPolicy = state._currentTurnSessionReasoningItemIdPolicy;
+  if (reasoningItemIdPolicy === undefined) {
+    throw new UserError(
+      'Blocked session history replacement authority is incomplete.',
+    );
+  }
+  const hasDeferredItems =
+    state._currentTurnDeferredSessionItemIndexes.size > 0;
+  const plan = hasDeferredItems
+    ? buildRunItemPersistencePlan(state, state._generatedItems, false, true)
+    : undefined;
+  if (hasDeferredItems && plan?.transactionKind !== 'accepted_replace') {
+    throw new UserError(
+      'Blocked session history replacement authority is incomplete.',
+    );
+  }
+  const suffixRunItems = hasDeferredItems
+    ? plan!.runItemsToReplace
+    : state._generatedItems.slice(
+        blockedStartIndex,
+        state._currentTurnPersistedItemCount,
+      );
+  const expectedSuffix = normalizeItemsForSessionPersistence(
+    extractOutputItemsFromRunItems(suffixRunItems, reasoningItemIdPolicy),
+  );
+  const currentItems = await getSessionItems(session, state._context);
+  const comparableCurrentItems =
+    session.prepareHistoryItemsForPersistenceComparison?.(currentItems) ??
+    currentItems;
+  const comparableExpectedSuffix =
+    session.prepareHistoryItemsForPersistenceComparison?.(expectedSuffix) ??
+    expectedSuffix;
+  if (
+    comparableExpectedSuffix.length === 0 ||
+    !agentItemRangeMatches(
+      comparableCurrentItems,
+      comparableExpectedSuffix,
+      comparableCurrentItems.length - comparableExpectedSuffix.length,
+    )
+  ) {
+    throw new UserError(
+      'Session history suffix no longer matches the transaction precondition.',
+    );
+  }
+}
+
+function buildRunItemPersistencePlan(
+  state: RunState<any, any>,
+  items: RunItem[],
+  outputBlocked: boolean,
+  canUseHistoryTransactions: boolean,
+) {
+  const blockedSnapshot = outputBlocked
+    ? getBlockedOutputSessionSnapshotRunItems(state)
+    : [];
+  const blockedSnapshotStart =
+    state._generatedItems.length - blockedSnapshot.length;
+  return buildCanonicalRunItemPersistencePlan({
+    items,
+    alreadyPersistedCount: state._currentTurnPersistedItemCount ?? 0,
+    currentDeferredIndexes: state._currentTurnDeferredSessionItemIndexes,
+    outputBlocked,
+    canUseHistoryTransactions,
+    blockedSnapshot:
+      blockedSnapshot.length > 0 ||
+      (outputBlocked &&
+        canUseHistoryTransactions &&
+        items.length === (state._currentTurnPersistedItemCount ?? 0))
+        ? {
+            items: canUseHistoryTransactions
+              ? state._generatedItems.slice(blockedSnapshotStart)
+              : blockedSnapshot,
+            startIndex: blockedSnapshotStart,
+            alreadyPersistedCount:
+              state._currentTurnBlockedSessionStartIndex ??
+              state._currentTurnPersistedItemCount,
+          }
+        : undefined,
+  });
+}
+
+async function persistSessionRunItemPlan(options: {
+  session: Session | undefined;
+  state: RunState<any, any>;
+  persistencePlan: RunItemPersistencePlan;
+  sessionInputItems: AgentInputItem[] | undefined;
+  lastResponseId: string | undefined;
+  persistenceOptions: SessionPersistenceOptions;
+}): Promise<void> {
+  const {
+    session,
+    state,
+    persistencePlan,
+    sessionInputItems,
+    lastResponseId,
+    persistenceOptions,
+  } = options;
+  if (
+    persistenceOptions.outputBlocked === true &&
+    persistencePlan.useHistoryTransaction &&
+    persistencePlan.runItemsToPersist.length === 0 &&
+    (sessionInputItems?.length ?? 0) === 0
+  ) {
+    await prepareSessionHistoryTransactionsForRun(session, state, {
+      serverManagesConversation: false,
+    });
+    return;
+  }
+  await persistRunItemsToSession({
+    session,
+    state,
+    newRunItems: persistencePlan.runItemsToPersist,
+    runItemsToReplace: persistencePlan.runItemsToReplace,
+    processedRunItemCount: persistencePlan.processedRunItemCount,
+    deferredRunItemIndexes: persistencePlan.deferredRunItemIndexes,
+    useHistoryTransaction: persistencePlan.useHistoryTransaction,
+    transactionKind: persistencePlan.transactionKind,
+    extraInputItems: sessionInputItems,
+    lastResponseId: persistenceOptions.outputBlocked
+      ? undefined
+      : lastResponseId,
+    alreadyPersistedCount: persistencePlan.alreadyPersistedCount,
+    runCompaction:
+      persistenceOptions.outputBlocked === true
+        ? false
+        : (persistenceOptions.runCompaction ?? true),
+    compactionMode: persistenceOptions.compactionMode,
+    resumedSessionWritePreparation:
+      persistenceOptions.resumedSessionWritePreparation,
+    deferResumedSessionWrite:
+      persistenceOptions.deferResumedSessionWrite === true,
+  });
+}
+
+class SessionReconciliationRecoveryError extends Error {
+  readonly errors: readonly [unknown, unknown];
+  readonly cause: unknown;
+
+  constructor(
+    readonly primaryError: unknown,
+    readonly rollbackError: unknown,
+  ) {
+    super(
+      'Failed to reconcile legacy compaction session history and restore the previous session contents.',
+    );
+    this.name = 'SessionReconciliationRecoveryError';
+    this.errors = [primaryError, rollbackError];
+    this.cause = primaryError;
+  }
+}
+
+type PersistedInputOccurrence =
+  { type: 'owned'; index: number } | { type: 'injected'; item: AgentInputItem };
+
+type PreparedOwnedSource = {
+  item: AgentInputItem;
+  ownerIndex: number;
+};
+
+type PreparedOwnedSourcePosition = {
+  preparedIndex: number;
+  ownerIndex: number;
+};
+
 export type SessionPersistenceTracker = {
-  setPreparedItems: (items?: AgentInputItem[]) => void;
+  setPreparedItems: (
+    items?: AgentInputItem[],
+    preparedInput?: string | AgentInputItem[],
+  ) => void;
+  setPreparedTurnItems: (
+    preparedItems: AgentInputItem[],
+    processedItems: AgentInputItem[],
+  ) => void;
   recordTurnItems: (
     sourceItems: (AgentInputItem | undefined)[],
     filteredItems?: AgentInputItem[],
@@ -42,72 +1083,129 @@ export type SessionPersistenceTracker = {
 
 export function createSessionPersistenceTracker(options: {
   session?: Session;
+  runContext?: RunContext<any>;
+  compactionState?: SessionCompactionState;
   hasCallModelInputFilter: boolean;
   persistInput?: typeof saveStreamInputToSession;
   resumingFromState?: boolean;
+  resumedSessionInputItems?: AgentInputItem[];
 }): SessionPersistenceTracker | undefined {
-  const { session } = options;
-  if (!session) {
-    return undefined;
-  }
-
   class SessionPersistenceTrackerImpl implements SessionPersistenceTracker {
     private readonly session?: Session;
+    private readonly runContext?: RunContext<any>;
     private readonly hasCallModelInputFilter: boolean;
     private readonly persistInput?: typeof saveStreamInputToSession;
     private originalSnapshot: AgentInputItem[] | undefined;
     private filteredSnapshot: AgentInputItem[] | undefined;
-    private pendingWriteCounts: Map<string, number> | undefined;
+    private preparedSources: PreparedOwnedSource[] | undefined;
+    private initialPreparedItems: AgentInputItem[] | undefined;
+    private initialSourcePositions: PreparedOwnedSourcePosition[] | undefined;
+    private ownedFilteredItems = new Map<number, AgentInputItem>();
+    private persistedInputOrder: PersistedInputOccurrence[] = [];
     private persistedInput = false;
 
     constructor() {
       this.session = options.session;
+      this.runContext = options.runContext;
       this.hasCallModelInputFilter = options.hasCallModelInputFilter;
       this.persistInput = options.persistInput;
-      this.originalSnapshot = options.resumingFromState ? [] : undefined;
-      this.filteredSnapshot = undefined;
-      this.pendingWriteCounts = options.resumingFromState
-        ? new Map()
+      this.originalSnapshot = options.resumingFromState
+        ? cloneItems(options.resumedSessionInputItems ?? [])
         : undefined;
+      this.filteredSnapshot = options.resumedSessionInputItems
+        ? cloneItems(options.resumedSessionInputItems)
+        : undefined;
+      this.preparedSources = options.resumingFromState ? [] : undefined;
+      this.initialPreparedItems = options.resumingFromState ? [] : undefined;
+      this.initialSourcePositions = options.resumingFromState ? [] : undefined;
     }
 
-    setPreparedItems = (items?: AgentInputItem[]) => {
-      const sessionItems = items ?? [];
-      this.originalSnapshot = sessionItems.map((item) => structuredClone(item));
-      this.pendingWriteCounts = new Map();
-      for (const item of sessionItems) {
-        const key = getAgentInputItemKey(item);
-        this.pendingWriteCounts.set(
-          key,
-          (this.pendingWriteCounts.get(key) ?? 0) + 1,
+    setPreparedItems = (
+      items?: AgentInputItem[],
+      preparedInput?: string | AgentInputItem[],
+    ) => {
+      const sessionItems =
+        items ??
+        (this.session === undefined && preparedInput !== undefined
+          ? toAgentInputList(preparedInput)
+          : []);
+      this.originalSnapshot = cloneItems(
+        deduplicateAgentInputItemsPreferringLatest(sessionItems),
+      );
+      if (Array.isArray(preparedInput)) {
+        this.preparedSources = undefined;
+        this.initialPreparedItems = preparedInput;
+        this.initialSourcePositions = findOwnedItemIndexes(
+          preparedInput,
+          sessionItems,
         );
+      } else if (typeof preparedInput === 'string') {
+        this.preparedSources = undefined;
+        this.initialPreparedItems = sessionItems;
+        this.initialSourcePositions = findOwnedItemIndexes(
+          sessionItems,
+          sessionItems,
+        );
+      } else {
+        this.preparedSources = sessionItems.map((item, ownerIndex) => ({
+          item,
+          ownerIndex,
+        }));
+        this.initialPreparedItems = undefined;
+        this.initialSourcePositions = undefined;
       }
+      this.ownedFilteredItems.clear();
+      this.persistedInputOrder = [];
+    };
+
+    setPreparedTurnItems = (
+      preparedItems: AgentInputItem[],
+      processedItems: AgentInputItem[],
+    ) => {
+      if (!this.initialPreparedItems || !this.initialSourcePositions) {
+        return;
+      }
+      const preparedSources = mapPreparedSourcesAfterContextProcessing(
+        this.initialPreparedItems,
+        preparedItems,
+        this.initialSourcePositions,
+        { validateReplacements: false },
+      );
+      this.preparedSources = mapPreparedSourcesAfterContextProcessing(
+        preparedItems,
+        processedItems,
+        findPreparedSourcePositions(preparedItems, preparedSources),
+      );
     };
 
     recordTurnItems = (
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
     ) => {
-      const pendingCounts = this.pendingWriteCounts;
       if (filteredItems !== undefined) {
-        if (!pendingCounts) {
+        if (!this.preparedSources) {
           this.filteredSnapshot = cloneItems(filteredItems);
           return;
         }
-        const nextSnapshot = collectPersistableFilteredItems({
-          pendingCounts,
+        const next = reconcilePersistableFilteredItems({
+          preparedSources: this.preparedSources,
           sourceItems,
           filteredItems,
-          existingSnapshot: this.filteredSnapshot,
+          ownedFilteredItems: this.ownedFilteredItems,
+          persistedInputOrder: this.persistedInputOrder,
         });
-        if (nextSnapshot !== undefined) {
-          this.filteredSnapshot = nextSnapshot;
-        }
+        this.ownedFilteredItems = next.ownedFilteredItems;
+        this.persistedInputOrder = next.persistedInputOrder;
+        this.filteredSnapshot = next.filteredSnapshot;
         return;
       }
 
       this.filteredSnapshot = buildSnapshotForUnfilteredItems({
-        pendingCounts,
+        preparedSourceCounts: this.preparedSources
+          ? countItemReferences(
+              this.preparedSources.map((source) => source.item),
+            )
+          : undefined,
         sourceItems,
         existingSnapshot: this.filteredSnapshot,
       });
@@ -137,7 +1235,16 @@ export function createSessionPersistenceTracker(options: {
           return;
         }
         this.persistedInput = true;
-        await persistInput(this.session, itemsToPersist);
+        if (options.compactionState) {
+          await persistInput(
+            this.session,
+            itemsToPersist,
+            this.runContext,
+            options.compactionState,
+          );
+        } else {
+          await persistInput(this.session, itemsToPersist, this.runContext);
+        }
       };
     };
   }
@@ -149,91 +1256,371 @@ function cloneItems(items: AgentInputItem[]): AgentInputItem[] {
   return items.map((item) => structuredClone(item));
 }
 
-function buildSourceOccurrenceCounts(
-  sourceItems: (AgentInputItem | undefined)[],
-) {
-  const sourceOccurrenceCounts = new WeakMap<AgentInputItem, number>();
-  for (const source of sourceItems) {
-    if (!source || typeof source !== 'object') {
-      continue;
-    }
-    const nextCount = (sourceOccurrenceCounts.get(source) ?? 0) + 1;
-    sourceOccurrenceCounts.set(source, nextCount);
+function countItemReferences(
+  items: AgentInputItem[],
+): Map<AgentInputItem, number> {
+  const counts = new Map<AgentInputItem, number>();
+  for (const item of items) {
+    counts.set(item, (counts.get(item) ?? 0) + 1);
   }
-  return sourceOccurrenceCounts;
+  return counts;
 }
 
-function collectPersistableFilteredItems(options: {
-  pendingCounts: Map<string, number>;
-  sourceItems: (AgentInputItem | undefined)[];
-  filteredItems: AgentInputItem[];
-  existingSnapshot: AgentInputItem[] | undefined;
-}): AgentInputItem[] | undefined {
-  const { pendingCounts, sourceItems, filteredItems, existingSnapshot } =
-    options;
-  const persistableItems: AgentInputItem[] = [];
-  const sourceOccurrenceCounts = buildSourceOccurrenceCounts(sourceItems);
-  const consumeAnyPendingWriteSlot = () => {
-    for (const [key, remaining] of pendingCounts) {
-      if (remaining > 0) {
-        pendingCounts.set(key, remaining - 1);
-        return true;
+function findOwnedItemIndexes(
+  preparedInput: AgentInputItem[],
+  ownedItems: AgentInputItem[],
+): PreparedOwnedSourcePosition[] {
+  const remainingOwnerIndexes = new Map<AgentInputItem, number[]>();
+  for (const [ownerIndex, item] of ownedItems.entries()) {
+    const indexes = remainingOwnerIndexes.get(item) ?? [];
+    indexes.push(ownerIndex);
+    remainingOwnerIndexes.set(item, indexes);
+  }
+  const positions: PreparedOwnedSourcePosition[] = [];
+  for (const [index, item] of preparedInput.entries()) {
+    const ownerIndex = remainingOwnerIndexes.get(item)?.shift();
+    if (ownerIndex === undefined) {
+      continue;
+    }
+    positions.push({ preparedIndex: index, ownerIndex });
+  }
+  return positions;
+}
+
+function findPreparedSourcePositions(
+  preparedItems: AgentInputItem[],
+  preparedSources: PreparedOwnedSource[],
+): PreparedOwnedSourcePosition[] {
+  const remainingOwnerIndexes = new Map<AgentInputItem, number[]>();
+  for (const source of preparedSources) {
+    const indexes = remainingOwnerIndexes.get(source.item) ?? [];
+    indexes.push(source.ownerIndex);
+    remainingOwnerIndexes.set(source.item, indexes);
+  }
+  const positions: PreparedOwnedSourcePosition[] = [];
+  for (const [preparedIndex, item] of preparedItems.entries()) {
+    const ownerIndex = remainingOwnerIndexes.get(item)?.shift();
+    if (ownerIndex !== undefined) {
+      positions.push({ preparedIndex, ownerIndex });
+    }
+  }
+  return positions;
+}
+
+function mapPreparedSourcesAfterContextProcessing(
+  preparedItems: AgentInputItem[],
+  processedItems: AgentInputItem[],
+  preparedSourcePositions: PreparedOwnedSourcePosition[],
+  options: { validateReplacements?: boolean } = {},
+): PreparedOwnedSource[] {
+  const ownerIndexByPreparedIndex = new Map(
+    preparedSourcePositions.map(({ preparedIndex, ownerIndex }) => [
+      preparedIndex,
+      ownerIndex,
+    ]),
+  );
+  const preparedIndexesByReference = new Map<AgentInputItem, number[]>();
+  const preparedIndexesByKey = new Map<string, number[]>();
+  for (const [index, item] of preparedItems.entries()) {
+    const referenceIndexes = preparedIndexesByReference.get(item) ?? [];
+    referenceIndexes.push(index);
+    preparedIndexesByReference.set(item, referenceIndexes);
+
+    const key = getAgentInputItemKey(item);
+    const keyIndexes = preparedIndexesByKey.get(key) ?? [];
+    keyIndexes.push(index);
+    preparedIndexesByKey.set(key, keyIndexes);
+  }
+
+  const mappedPreparedIndexes = new Array<number | undefined>(
+    processedItems.length,
+  );
+  const usedPreparedIndexes = new Set<number>();
+  const ambiguousKeys = new Set<string>();
+  const ambiguousProcessedIndexes = new Set<number>();
+
+  const mapOccurrences = <T>(
+    processedIndexesByIdentity: Map<T, number[]>,
+    preparedIndexesByIdentity: Map<T, number[]>,
+  ) => {
+    for (const [identity, processedIndexes] of processedIndexesByIdentity) {
+      const availablePreparedIndexes = (
+        preparedIndexesByIdentity.get(identity) ?? []
+      ).filter((index) => !usedPreparedIndexes.has(index));
+      const availableProcessedIndexes = processedIndexes.filter(
+        (index) => mappedPreparedIndexes[index] === undefined,
+      );
+
+      for (
+        let index = 0;
+        index <
+        Math.min(
+          availableProcessedIndexes.length,
+          availablePreparedIndexes.length,
+        );
+        index++
+      ) {
+        const processedIndex = availableProcessedIndexes[index];
+        const preparedIndex = availablePreparedIndexes[index];
+        if (processedIndex === undefined || preparedIndex === undefined) {
+          continue;
+        }
+        mappedPreparedIndexes[processedIndex] = preparedIndex;
+        usedPreparedIndexes.add(preparedIndex);
       }
     }
-    return false;
   };
+
+  const processedIndexesByReference = new Map<AgentInputItem, number[]>();
+  for (const [index, item] of processedItems.entries()) {
+    const indexes = processedIndexesByReference.get(item) ?? [];
+    indexes.push(index);
+    processedIndexesByReference.set(item, indexes);
+  }
+  mapOccurrences(processedIndexesByReference, preparedIndexesByReference);
+  const referenceMappedPreparedIndexes = new Set(usedPreparedIndexes);
+  for (const [item, processedIndexes] of processedIndexesByReference) {
+    const preparedIndexes = preparedIndexesByReference.get(item);
+    if (preparedIndexes === undefined) {
+      continue;
+    }
+    const preparedCount = preparedIndexes.length;
+    for (const processedIndex of processedIndexes.slice(preparedCount)) {
+      ambiguousKeys.add(getAgentInputItemKey(item));
+      ambiguousProcessedIndexes.add(processedIndex);
+    }
+  }
+
+  const processedIndexesByKey = new Map<string, number[]>();
+  for (const [index, item] of processedItems.entries()) {
+    if (
+      mappedPreparedIndexes[index] !== undefined ||
+      ambiguousProcessedIndexes.has(index)
+    ) {
+      continue;
+    }
+    const key = getAgentInputItemKey(item);
+    const indexes = processedIndexesByKey.get(key) ?? [];
+    indexes.push(index);
+    processedIndexesByKey.set(key, indexes);
+  }
+  const availablePreparedCountByKey = new Map<string, number>();
+  for (const [key, indexes] of preparedIndexesByKey) {
+    availablePreparedCountByKey.set(
+      key,
+      indexes.filter((index) => !usedPreparedIndexes.has(index)).length,
+    );
+  }
+  for (const [key, indexes] of processedIndexesByKey) {
+    const availablePreparedCount = availablePreparedCountByKey.get(key) ?? 0;
+    if (
+      preparedIndexesByKey.has(key) &&
+      indexes.length > availablePreparedCount
+    ) {
+      ambiguousKeys.add(key);
+      indexes.forEach((index) => ambiguousProcessedIndexes.add(index));
+    }
+  }
+
+  // Reserve unchanged positional clones before matching equal-content occurrences globally.
+  // Otherwise, an earlier removed occurrence can steal a later clone's prepared position and
+  // cause an injected replacement to inherit the clone's Session ownership. Equal-sized key
+  // groups retain forward occurrence matching because unrelated insertions may shift the group.
+  for (const [index, item] of processedItems.entries()) {
+    const preparedItem = preparedItems[index];
+    const key = getAgentInputItemKey(item);
+    if (
+      mappedPreparedIndexes[index] !== undefined ||
+      ambiguousProcessedIndexes.has(index) ||
+      preparedItem === undefined ||
+      usedPreparedIndexes.has(index) ||
+      key !== getAgentInputItemKey(preparedItem) ||
+      (processedIndexesByKey.get(key)?.length ?? 0) >=
+        (availablePreparedCountByKey.get(key) ?? 0)
+    ) {
+      continue;
+    }
+    mappedPreparedIndexes[index] = index;
+    usedPreparedIndexes.add(index);
+  }
+
+  // Public capabilities may return clones. Resolve remaining occurrences against the complete
+  // prepared sequence so callback reordering and equal-content history retain their ownership.
+  const matchableProcessedIndexesByKey = new Map(
+    [...processedIndexesByKey].filter(([, indexes]) =>
+      indexes.every((index) => !ambiguousProcessedIndexes.has(index)),
+    ),
+  );
+  mapOccurrences(matchableProcessedIndexesByKey, preparedIndexesByKey);
+
+  const remainingProcessedIndexes = processedItems
+    .map((_, index) => index)
+    .filter(
+      (index) =>
+        mappedPreparedIndexes[index] === undefined &&
+        !ambiguousProcessedIndexes.has(index),
+    );
+  const remainingPreparedIndexes = preparedItems
+    .map((_, index) => index)
+    .filter(
+      (index) =>
+        !usedPreparedIndexes.has(index) &&
+        !ambiguousKeys.has(getAgentInputItemKey(preparedItems[index]!)),
+    );
+
+  // Preserve the explicitly supported whole-context single-item rewrite. Once any surrounding
+  // occurrence exists, an unmatched item could instead be a deletion plus an injection, so leave
+  // it unowned rather than assigning Session provenance from matching residual cardinality alone.
+  if (
+    options.validateReplacements !== false &&
+    preparedItems.length === 1 &&
+    processedItems.length === 1 &&
+    remainingProcessedIndexes.length === 1 &&
+    remainingPreparedIndexes.length === 1
+  ) {
+    const processedIndex = remainingProcessedIndexes[0];
+    const preparedIndex = remainingPreparedIndexes[0];
+    if (processedIndex !== undefined && preparedIndex !== undefined) {
+      mappedPreparedIndexes[processedIndex] = preparedIndex;
+      usedPreparedIndexes.add(preparedIndex);
+    }
+  }
+
+  const hasUnmatchedProcessedItem = remainingProcessedIndexes.some(
+    (index) => mappedPreparedIndexes[index] === undefined,
+  );
+  const hasUnmatchedOwnedItem = remainingPreparedIndexes.some(
+    (index) =>
+      !usedPreparedIndexes.has(index) && ownerIndexByPreparedIndex.has(index),
+  );
+  const hasUnprovenOwnedClone = [...preparedIndexesByKey.values()].some(
+    (indexes) =>
+      indexes.some((index) => ownerIndexByPreparedIndex.has(index)) &&
+      indexes.some((index) => !ownerIndexByPreparedIndex.has(index)) &&
+      indexes.some(
+        (index) =>
+          ownerIndexByPreparedIndex.has(index) &&
+          usedPreparedIndexes.has(index) &&
+          !referenceMappedPreparedIndexes.has(index),
+      ) &&
+      indexes.some((index) => !usedPreparedIndexes.has(index)),
+  );
+  if (
+    options.validateReplacements !== false &&
+    hasUnmatchedProcessedItem &&
+    (hasUnmatchedOwnedItem || hasUnprovenOwnedClone)
+  ) {
+    throw new UserError(
+      'Capability.processContext() cannot replace Session-owned input without preserving its identity. Use callModelInputFilter for persistence-aware input replacement.',
+    );
+  }
+
+  return processedItems.flatMap((item, index) => {
+    const preparedIndex = mappedPreparedIndexes[index];
+    const ownerIndex =
+      preparedIndex === undefined
+        ? undefined
+        : ownerIndexByPreparedIndex.get(preparedIndex);
+    return ownerIndex === undefined ? [] : [{ item, ownerIndex }];
+  });
+}
+
+/**
+ * Maps selected input occurrences through sandbox capability context processing.
+ */
+export function mapOwnedInputItemsAfterContextProcessing(
+  preparedItems: AgentInputItem[],
+  processedItems: AgentInputItem[],
+  ownedItems: AgentInputItem[],
+): Array<{ item: AgentInputItem; ownerIndex: number }> {
+  return mapPreparedSourcesAfterContextProcessing(
+    preparedItems,
+    processedItems,
+    findOwnedItemIndexes(preparedItems, ownedItems),
+  );
+}
+
+function reconcilePersistableFilteredItems(options: {
+  preparedSources: PreparedOwnedSource[];
+  sourceItems: (AgentInputItem | undefined)[];
+  filteredItems: AgentInputItem[];
+  ownedFilteredItems: Map<number, AgentInputItem>;
+  persistedInputOrder: PersistedInputOccurrence[];
+}): {
+  ownedFilteredItems: Map<number, AgentInputItem>;
+  persistedInputOrder: PersistedInputOccurrence[];
+  filteredSnapshot: AgentInputItem[];
+} {
+  const {
+    preparedSources,
+    sourceItems,
+    filteredItems,
+    ownedFilteredItems,
+    persistedInputOrder,
+  } = options;
+  const sourceOwnerIndexes = new Map<AgentInputItem, number[]>();
+  for (const source of preparedSources) {
+    const ownerIndexes = sourceOwnerIndexes.get(source.item) ?? [];
+    ownerIndexes.push(source.ownerIndex);
+    sourceOwnerIndexes.set(source.item, ownerIndexes);
+  }
+  const sourceOccurrences = new Map<AgentInputItem, number>();
+  const representedOwnedIndexes = new Set<number>();
+  const currentOrder: PersistedInputOccurrence[] = [];
+  const nextOwnedFilteredItems = new Map(ownedFilteredItems);
 
   for (let i = 0; i < filteredItems.length; i++) {
     const filteredItem = filteredItems[i];
     if (!filteredItem) {
       continue;
     }
-    let allocated = false;
     const source = sourceItems[i];
     if (source && typeof source === 'object') {
-      const pendingOccurrences = (sourceOccurrenceCounts.get(source) ?? 0) - 1;
-      sourceOccurrenceCounts.set(source, pendingOccurrences);
-      if (pendingOccurrences > 0) {
-        continue;
+      const occurrence = sourceOccurrences.get(source) ?? 0;
+      sourceOccurrences.set(source, occurrence + 1);
+      const ownedIndex = sourceOwnerIndexes.get(source)?.[occurrence];
+      if (ownedIndex !== undefined) {
+        representedOwnedIndexes.add(ownedIndex);
+        nextOwnedFilteredItems.set(ownedIndex, structuredClone(filteredItem));
+        currentOrder.push({ type: 'owned', index: ownedIndex });
       }
-      const sourceKey = getAgentInputItemKey(source);
-      const remaining = pendingCounts.get(sourceKey) ?? 0;
-      if (remaining > 0) {
-        pendingCounts.set(sourceKey, remaining - 1);
-        persistableItems.push(structuredClone(filteredItem));
-        allocated = true;
-        continue;
-      }
-    }
-    const filteredKey = getAgentInputItemKey(filteredItem);
-    const filteredRemaining = pendingCounts.get(filteredKey) ?? 0;
-    if (filteredRemaining > 0) {
-      pendingCounts.set(filteredKey, filteredRemaining - 1);
-      persistableItems.push(structuredClone(filteredItem));
-      allocated = true;
       continue;
     }
-    if (!source && consumeAnyPendingWriteSlot()) {
-      persistableItems.push(structuredClone(filteredItem));
-      allocated = true;
-    }
-    if (!allocated && !source && existingSnapshot === undefined) {
-      persistableItems.push(structuredClone(filteredItem));
-    }
+    // Items without a source were injected by the callback. Preserve them without attempting
+    // content-based identity matching, which could collapse ordinary messages.
+    currentOrder.push({
+      type: 'injected',
+      item: structuredClone(filteredItem),
+    });
   }
-  if (persistableItems.length > 0 || existingSnapshot === undefined) {
-    return persistableItems;
-  }
-  return existingSnapshot;
+
+  const nextPersistedInputOrder = persistedInputOrder.filter(
+    (occurrence) =>
+      occurrence.type === 'owned' &&
+      !representedOwnedIndexes.has(occurrence.index),
+  );
+  nextPersistedInputOrder.push(...currentOrder);
+
+  return {
+    ownedFilteredItems: nextOwnedFilteredItems,
+    persistedInputOrder: nextPersistedInputOrder,
+    filteredSnapshot: nextPersistedInputOrder.flatMap((occurrence) => {
+      if (occurrence.type === 'injected') {
+        return [structuredClone(occurrence.item)];
+      }
+      const item = nextOwnedFilteredItems.get(occurrence.index);
+      return item ? [structuredClone(item)] : [];
+    }),
+  };
 }
 
 function buildSnapshotForUnfilteredItems(options: {
-  pendingCounts: Map<string, number> | undefined;
+  preparedSourceCounts: Map<AgentInputItem, number> | undefined;
   sourceItems: (AgentInputItem | undefined)[];
   existingSnapshot: AgentInputItem[] | undefined;
 }): AgentInputItem[] {
-  const { pendingCounts, sourceItems, existingSnapshot } = options;
-  if (!pendingCounts) {
+  const { preparedSourceCounts, sourceItems, existingSnapshot } = options;
+  if (!preparedSourceCounts) {
     const filtered = sourceItems
       .filter((item): item is AgentInputItem => Boolean(item))
       .map((item) => structuredClone(item));
@@ -245,16 +1632,17 @@ function buildSnapshotForUnfilteredItems(options: {
   }
 
   const filtered: AgentInputItem[] = [];
+  const includedSourceCounts = new Map<AgentInputItem, number>();
   for (const item of sourceItems) {
     if (!item) {
       continue;
     }
-    const key = getAgentInputItemKey(item);
-    const remaining = pendingCounts.get(key) ?? 0;
-    if (remaining <= 0) {
+    const preparedOccurrences = preparedSourceCounts.get(item) ?? 0;
+    const includedOccurrences = includedSourceCounts.get(item) ?? 0;
+    if (includedOccurrences >= preparedOccurrences) {
       continue;
     }
-    pendingCounts.set(key, remaining - 1);
+    includedSourceCounts.set(item, includedOccurrences + 1);
     filtered.push(structuredClone(item));
   }
   if (filtered.length > 0) {
@@ -267,10 +1655,38 @@ export async function saveToSession(
   session: Session | undefined,
   sessionInputItems: AgentInputItem[] | undefined,
   result: RunResult<any, any>,
+  options: SessionPersistenceOptions = {},
 ): Promise<void> {
   const state = result.state;
-  const alreadyPersisted = state._currentTurnPersistedItemCount ?? 0;
-  const newRunItems = result.newItems.slice(alreadyPersisted);
+  const additionalRunItems = options.additionalRunItems ?? [];
+  if (additionalRunItems.length > 0) {
+    const { additionalRunItems: _additionalRunItems, ...baseOptions } = options;
+    await saveToSession(session, sessionInputItems, result, {
+      ...baseOptions,
+      runCompaction: false,
+    });
+    await persistRunItemsToSession({
+      session,
+      state,
+      newRunItems: additionalRunItems,
+      runItemsToReplace: [],
+      processedRunItemCount: additionalRunItems.length,
+      deferredRunItemIndexes: [],
+      useHistoryTransaction: false,
+      extraInputItems: [],
+      lastResponseId: result.lastResponseId,
+      alreadyPersistedCount: state._currentTurnPersistedItemCount,
+      runCompaction: options.runCompaction ?? true,
+      compactionMode: options.compactionMode,
+    });
+    return;
+  }
+  const persistencePlan = buildRunItemPersistencePlan(
+    state,
+    result.newItems,
+    options.outputBlocked === true,
+    isSessionHistoryTransactionAwareSession(session),
+  );
 
   if (
     typeof process !== 'undefined' &&
@@ -278,23 +1694,25 @@ export async function saveToSession(
   ) {
     console.debug(
       'saveToSession:newRunItems',
-      newRunItems.map((item) => item.type),
+      persistencePlan.runItemsToPersist.map((item) => item.type),
     );
   }
 
-  await persistRunItemsToSession({
+  await persistSessionRunItemPlan({
     session,
     state,
-    newRunItems,
-    extraInputItems: sessionInputItems,
+    persistencePlan,
+    sessionInputItems,
     lastResponseId: result.lastResponseId,
-    alreadyPersistedCount: alreadyPersisted,
+    persistenceOptions: options,
   });
 }
 
 export async function saveStreamInputToSession(
   session: Session | undefined,
   sessionInputItems: AgentInputItem[] | undefined,
+  runContext?: RunContext<any>,
+  compactionState?: SessionCompactionState,
 ): Promise<void> {
   if (!session) {
     return;
@@ -303,24 +1721,156 @@ export async function saveStreamInputToSession(
     return;
   }
   const sanitizedInput = normalizeItemsForSessionPersistence(sessionInputItems);
-  await session.addItems(sanitizedInput);
+  const compactedInput = trimToLatestCompaction(sanitizedInput);
+  assertPersistableCompactionBoundary(compactedInput);
+  if (compactedInput[0]?.type === 'compaction') {
+    const previousItems = await getSessionItems(session, runContext);
+    await replaceSessionItemsWithRecovery(
+      session,
+      previousItems,
+      compactedInput,
+      runContext,
+    );
+    return;
+  }
+  await addSessionItems(session, sanitizedInput, runContext, compactionState);
 }
 
 export async function saveStreamResultToSession(
   session: Session | undefined,
   result: StreamedRunResult<any, any>,
+  options: SessionPersistenceOptions = {},
+  sessionInputItems?: AgentInputItem[],
 ): Promise<void> {
   const state = result.state;
-  const alreadyPersisted = state._currentTurnPersistedItemCount ?? 0;
-  const newRunItems = result.newItems.slice(alreadyPersisted);
+  const additionalRunItems = options.additionalRunItems ?? [];
+  if (additionalRunItems.length > 0) {
+    const { additionalRunItems: _additionalRunItems, ...baseOptions } = options;
+    await saveStreamResultToSession(
+      session,
+      result,
+      {
+        ...baseOptions,
+        runCompaction: false,
+      },
+      sessionInputItems,
+    );
+    await persistRunItemsToSession({
+      session,
+      state,
+      newRunItems: additionalRunItems,
+      runItemsToReplace: [],
+      processedRunItemCount: additionalRunItems.length,
+      deferredRunItemIndexes: [],
+      useHistoryTransaction: false,
+      extraInputItems: [],
+      lastResponseId: result.lastResponseId,
+      alreadyPersistedCount: state._currentTurnPersistedItemCount,
+      runCompaction: options.runCompaction ?? true,
+      compactionMode: options.compactionMode,
+    });
+    return;
+  }
+  const persistencePlan = buildRunItemPersistencePlan(
+    state,
+    result.newItems,
+    options.outputBlocked === true,
+    isSessionHistoryTransactionAwareSession(session),
+  );
 
-  await persistRunItemsToSession({
+  await persistSessionRunItemPlan({
     session,
     state,
-    newRunItems,
+    persistencePlan,
+    sessionInputItems,
     lastResponseId: result.lastResponseId,
-    alreadyPersistedCount: alreadyPersisted,
+    persistenceOptions: options,
   });
+}
+
+export async function reconcileLegacyCompactionSessionBeforeResume(
+  session: Session | undefined,
+  state: RunState<any, any>,
+): Promise<void> {
+  const pendingLegacyItems = state._pendingLegacyCompactionSessionItems;
+  if (pendingLegacyItems === undefined) {
+    return;
+  }
+  const normalizedPendingItems =
+    normalizeItemsForSessionPersistence(pendingLegacyItems);
+  assertPersistableCompactionBoundary(normalizedPendingItems);
+  assertPendingLegacyCompactionItemsMatchState(
+    state,
+    normalizedPendingItems,
+    undefined,
+  );
+  if (!session) {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  const reasoningItemIdPolicy =
+    session.preserveReasoningItemIdsForPersistence?.() === true
+      ? undefined
+      : state._reasoningItemIdPolicy;
+  const sanitizedPendingItems = normalizeItemsForSessionPersistence(
+    pendingLegacyItems.map((item) =>
+      stripReasoningItemIdForPolicy(item, reasoningItemIdPolicy),
+    ),
+  );
+  assertPendingLegacyCompactionItemsMatchState(
+    state,
+    sanitizedPendingItems,
+    reasoningItemIdPolicy,
+  );
+  await reconcileLegacyCompactionSessionItems(
+    session,
+    sanitizedPendingItems,
+    state._context,
+  );
+  state._pendingLegacyCompactionSessionItems = undefined;
+}
+
+function assertPendingLegacyCompactionItemsMatchState(
+  state: RunState<any, any>,
+  pendingItems: AgentInputItem[],
+  reasoningItemIdPolicy: ReasoningItemIdPolicy | undefined,
+): void {
+  if (pendingItems.length < 2 || pendingItems[0]?.type !== 'compaction') {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  const persistedItemCount = state._currentTurnPersistedItemCount;
+  if (
+    !Number.isInteger(persistedItemCount) ||
+    persistedItemCount < 1 ||
+    persistedItemCount > state._generatedItems.length
+  ) {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  let matchingCandidates = 0;
+  for (let index = 0; index < persistedItemCount; index += 1) {
+    if (state._generatedItems[index]?.type !== 'compaction_item') {
+      continue;
+    }
+    const candidateItems = normalizeItemsForSessionPersistence(
+      extractOutputItemsFromRunItems(
+        state._generatedItems.slice(index, persistedItemCount),
+        reasoningItemIdPolicy,
+      ),
+    );
+    if (
+      candidateItems.length > 1 &&
+      agentItemRangeMatches(candidateItems, pendingItems, 0) &&
+      candidateItems.length === pendingItems.length
+    ) {
+      matchingCandidates += 1;
+    }
+  }
+
+  if (matchingCandidates !== 1) {
+    throwLegacyCompactionReconciliationError();
+  }
 }
 
 export async function prepareInputItemsWithSession(
@@ -332,7 +1882,11 @@ export async function prepareInputItemsWithSession(
     preserveDroppedNewItems?: boolean;
     reasoningItemIdPolicy?: ReasoningItemIdPolicy;
   },
+  runContext?: RunContext<any>,
+  compactionState?: SessionCompactionState,
 ): Promise<PreparedInputWithSessionResult> {
+  const newInputItems = toAgentInputList(input);
+  assertValidCompactionItems(newInputItems);
   if (!session) {
     return {
       preparedInput: input,
@@ -345,9 +1899,19 @@ export async function prepareInputItemsWithSession(
   const preserveDroppedNewItems = options?.preserveDroppedNewItems ?? false;
   const reasoningItemIdPolicy = options?.reasoningItemIdPolicy;
 
-  const history = await session.getItems();
-  const newInputItems = toAgentInputList(input);
-
+  let storedItems: AgentInputItem[];
+  if (
+    compactionState?.session === session &&
+    isOpenAIResponsesCompactionOwnershipAwareSession(session)
+  ) {
+    const snapshot = await session.getItemsWithCompactionOwnership(runContext);
+    compactionState.ownership = snapshot.ownership;
+    storedItems = snapshot.items;
+  } else {
+    storedItems = await getSessionItems(session, runContext);
+  }
+  const history = trimToLatestCompaction(storedItems);
+  assertPersistableCompactionBoundary(history);
   if (!sessionInputCallback) {
     const historyForModelInput = history.map((item) =>
       prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy),
@@ -365,6 +1929,9 @@ export async function prepareInputItemsWithSession(
 
   const historySnapshot = history.slice();
   const newInputSnapshot = newInputItems.slice();
+  // Keep the original history objects alive so their identities remain valid even if the
+  // callback removes them from the list it receives.
+  const originalHistoryItems = new Set(historySnapshot);
 
   const combined = await sessionInputCallback(history, newInputItems);
   if (!Array.isArray(combined)) {
@@ -372,6 +1939,7 @@ export async function prepareInputItemsWithSession(
       'Session input callback must return an array of AgentInputItem objects.',
     );
   }
+  assertValidCompactionItems(combined);
 
   const historyCounts = buildItemFrequencyMap(historySnapshot, {
     session,
@@ -391,6 +1959,17 @@ export async function prepareInputItemsWithSession(
       reasoningItemIdPolicy,
     );
     const newInputKey = getAgentInputItemKey(item);
+    if (originalHistoryItems.has(item)) {
+      if (removeAgentInputFromPool(historyRefs, item)) {
+        decrementCount(historyCounts, historyKey);
+      }
+      if (removeAgentInputFromPool(newInputRefs, item)) {
+        decrementCount(newInputCounts, newInputKey);
+      }
+      historyIndexes.add(index);
+      continue;
+    }
+
     if (removeAgentInputFromPool(newInputRefs, item)) {
       decrementCount(newInputCounts, newInputKey);
       appended.push(item);
@@ -492,182 +2071,493 @@ function getHistoryItemModelInputKey(
   );
 }
 
-function normalizeItemsForSessionPersistence(
-  items: AgentInputItem[],
-): AgentInputItem[] {
-  return items.map((item) =>
-    sanitizeValueForSession(stripTransientCallIds(item)),
-  );
-}
-
-type SessionBinaryContext = {
-  mediaType?: string;
-};
-
-function sanitizeValueForSession(
-  value: AgentInputItem,
-  context?: SessionBinaryContext,
-): AgentInputItem;
-function sanitizeValueForSession(
-  value: unknown,
-  context?: SessionBinaryContext,
-): unknown;
-function sanitizeValueForSession(
-  value: unknown,
-  context: SessionBinaryContext = {},
-): unknown {
-  if (value === null || value === undefined) {
-    return value;
-  }
-
-  const binary = toUint8ArrayFromBinary(value);
-  if (binary) {
-    return toDataUrlFromBytes(binary, context.mediaType);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => sanitizeValueForSession(entry, context));
-  }
-
-  if (!isPlainObject(value)) {
-    return value;
-  }
-
-  const record = value as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
-
-  const mediaType =
-    typeof record.mediaType === 'string' && record.mediaType.length > 0
-      ? (record.mediaType as string)
-      : context.mediaType;
-
-  for (const [key, entry] of Object.entries(record)) {
-    const nextContext =
-      key === 'data' || key === 'fileData' ? { mediaType } : context;
-    result[key] = sanitizeValueForSession(entry, nextContext);
-  }
-
-  return result;
-}
-
-function toDataUrlFromBytes(bytes: Uint8Array, mediaType?: string): string {
-  const base64 = encodeUint8ArrayToBase64(bytes);
-  const type =
-    mediaType && !mediaType.startsWith('data:') ? mediaType : 'text/plain';
-  return `data:${type};base64,${base64}`;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function stripTransientCallIds(value: AgentInputItem): AgentInputItem;
-function stripTransientCallIds(value: unknown): unknown;
-function stripTransientCallIds(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => stripTransientCallIds(entry));
-  }
-  if (!isPlainObject(value)) {
-    return value;
-  }
-  const record = value as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
-  const isProtocolItem =
-    typeof record.type === 'string' && record.type.length > 0;
-  const shouldStripId = isProtocolItem && shouldStripIdForProtocolItem(record);
-  for (const [key, entry] of Object.entries(record)) {
-    if (shouldStripId && key === 'id') {
-      continue;
-    }
-    result[key] = stripTransientCallIds(entry);
-  }
-  return result;
-}
-
-function shouldStripIdForProtocolItem(
-  record: Record<string, unknown>,
-): boolean {
-  switch (record.type) {
-    case 'function_call':
-    case 'function_call_result':
-      return true;
-    case 'tool_search_call':
-    case 'tool_search_output':
-      return hasToolSearchCallId(record);
-    default:
-      return false;
-  }
-}
-
-function hasToolSearchCallId(record: Record<string, unknown>): boolean {
-  const topLevelCallId = record.call_id ?? record.callId;
-  if (typeof topLevelCallId === 'string' && topLevelCallId.length > 0) {
-    return true;
-  }
-
-  const providerData = isPlainObject(record.providerData)
-    ? (record.providerData as Record<string, unknown>)
-    : undefined;
-  const providerCallId = providerData?.call_id ?? providerData?.callId;
-  return typeof providerCallId === 'string' && providerCallId.length > 0;
-}
-
 async function persistRunItemsToSession(options: {
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
+  runItemsToReplace: RunItem[];
+  processedRunItemCount: number;
+  deferredRunItemIndexes: number[];
+  useHistoryTransaction: boolean;
+  transactionKind?: 'blocked_append' | 'accepted_replace';
   extraInputItems?: AgentInputItem[] | undefined;
   lastResponseId?: string;
   alreadyPersistedCount: number;
+  runCompaction: boolean;
+  compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'];
+  resumedSessionWritePreparation?: ResumedSessionWritePreparation;
+  deferResumedSessionWrite?: boolean;
 }): Promise<void> {
   const {
     session,
     state,
     newRunItems,
+    runItemsToReplace,
+    processedRunItemCount,
+    deferredRunItemIndexes,
+    useHistoryTransaction,
+    transactionKind,
     extraInputItems = [],
     lastResponseId,
     alreadyPersistedCount,
+    runCompaction,
+    compactionMode,
+    resumedSessionWritePreparation,
+    deferResumedSessionWrite = false,
   } = options;
 
   if (!session) {
     return;
   }
 
+  if (
+    state._pendingLegacyCompactionSessionItems !== undefined &&
+    resumedSessionWritePreparation === undefined
+  ) {
+    await prepareSessionHistoryTransactionsForRun(session, state, {
+      serverManagesConversation: false,
+    });
+  }
+
+  const effectiveReasoningItemIdPolicy =
+    resumedSessionWritePreparation?.reasoningItemIdPolicy ??
+    getEffectiveSessionReasoningItemIdPolicy(session, state);
+  const frozenReasoningItemIdPolicy =
+    useHistoryTransaction || transactionKind === 'blocked_append'
+      ? (state._currentTurnSessionReasoningItemIdPolicy ??
+        effectiveReasoningItemIdPolicy)
+      : effectiveReasoningItemIdPolicy;
+  if (
+    useHistoryTransaction &&
+    transactionKind === 'accepted_replace' &&
+    (state._currentTurnBlockedSessionStartIndex === undefined ||
+      state._currentTurnSessionReasoningItemIdPolicy === undefined)
+  ) {
+    throw new UserError(
+      'Accepted session history replacement is missing its blocked-output persistence authority.',
+    );
+  }
   const itemsToSave = [
     ...extraInputItems,
-    ...extractOutputItemsFromRunItems(
-      newRunItems,
-      session.preserveReasoningItemIdsForPersistence?.() === true
-        ? undefined
-        : state._reasoningItemIdPolicy,
-    ),
+    ...extractOutputItemsFromRunItems(newRunItems, frozenReasoningItemIdPolicy),
   ];
+  const sanitizedItems = normalizeItemsForSessionPersistence(itemsToSave);
+  const compactedItems = trimToLatestCompaction(sanitizedItems);
+  if (
+    resumedSessionWritePreparation &&
+    !useHistoryTransaction &&
+    compactedItems[0]?.type !== 'compaction'
+  ) {
+    checkpointPreparedResumedSessionWrite({
+      session,
+      state,
+      preparation: resumedSessionWritePreparation,
+      items: sanitizedItems,
+      alreadyPersistedCount,
+      persistedItemCount: alreadyPersistedCount + processedRunItemCount,
+      reasoningItemIdPolicy: frozenReasoningItemIdPolicy,
+    });
+    if (deferResumedSessionWrite) {
+      return;
+    }
+    if (
+      getEffectiveSessionReasoningItemIdPolicy(session, state) !==
+      resumedSessionWritePreparation.reasoningItemIdPolicy
+    ) {
+      throw new UserError(
+        'Session persistence policy changed after resumed tool execution.',
+      );
+    }
+  }
+
+  const hadPendingHistoryTransaction =
+    state._pendingSessionHistoryTransaction !== undefined;
+  await prepareSessionHistoryTransactionsForRun(session, state, {
+    serverManagesConversation: false,
+  });
+  if (
+    hadPendingHistoryTransaction &&
+    state._pendingSessionHistoryTransaction === undefined
+  ) {
+    if (runCompaction) {
+      await runCompactionOnSession(
+        session,
+        lastResponseId,
+        state,
+        compactionMode,
+      );
+    }
+    return;
+  }
+  const persistedItemCount = alreadyPersistedCount + processedRunItemCount;
+  const commitPersistenceState = () => {
+    commitSessionPersistenceState({
+      state,
+      persistedItemCount,
+      deferredRunItemIndexes,
+    });
+  };
 
   if (itemsToSave.length === 0) {
-    state._currentTurnPersistedItemCount =
-      alreadyPersistedCount + newRunItems.length;
-    await runCompactionOnSession(session, lastResponseId, state);
+    const pendingApprovedToolInputCompaction =
+      hasPendingApprovedToolInputCompaction(state);
+    if (pendingApprovedToolInputCompaction) {
+      if (!runCompaction || compactionMode !== 'input') {
+        throw new UserError(
+          'Pending Session compaction must settle before other persistence work.',
+        );
+      }
+      await completePendingApprovedToolInputCompaction(session, state);
+      return;
+    }
+    commitPersistenceState();
+    if (runCompaction) {
+      await runCompactionOnSession(
+        session,
+        lastResponseId,
+        state,
+        compactionMode,
+      );
+    }
     return;
   }
 
-  const sanitizedItems = normalizeItemsForSessionPersistence(itemsToSave);
-  await session.addItems(sanitizedItems);
-  await runCompactionOnSession(session, lastResponseId, state);
-  state._currentTurnPersistedItemCount =
-    alreadyPersistedCount + newRunItems.length;
+  if (useHistoryTransaction) {
+    if (
+      !isSessionHistoryTransactionAwareSession(session) ||
+      transactionKind === undefined ||
+      state._currentTurnSessionHistoryTransactionSessionId === undefined ||
+      state._currentTurnSessionReasoningItemIdPolicy === undefined
+    ) {
+      throw new UserError(
+        'Session history transaction capability was lost while persisting run items.',
+      );
+    }
+    const normalizedInputItems =
+      normalizeItemsForSessionPersistence(extraInputItems);
+    const frozenInputItems =
+      state._currentTurnSessionHistoryTransactionInputItems;
+    if (
+      frozenInputItems === undefined ||
+      frozenInputItems.length !== normalizedInputItems.length ||
+      !agentItemRangeMatches(normalizedInputItems, frozenInputItems, 0)
+    ) {
+      throw new UserError(
+        'Session history transaction input no longer matches the pre-execution snapshot.',
+      );
+    }
+    const persistedItemCount = alreadyPersistedCount + processedRunItemCount;
+    state._currentTurnSessionHistoryTransactionCanReplaceAcceptedOutput ??=
+      state._serializedCurrentStep === undefined ||
+      state._currentStep !== state._serializedCurrentStep;
+    const operationId = getSessionHistoryTransactionOperationId(
+      state,
+      transactionKind,
+      alreadyPersistedCount,
+      persistedItemCount,
+    );
+    if (newRunItems.length > 0 || deferredRunItemIndexes.length > 0) {
+      state._currentTurnBlockedSessionStartIndex ??= alreadyPersistedCount;
+    }
+    state._pendingSessionHistoryTransaction = structuredClone({
+      operationId,
+      transactionKind,
+      runItemIndexes: getRunItemIndexesForPendingTransaction(
+        state,
+        newRunItems,
+      ),
+      replaceRunItemIndexes: getRunItemIndexesForPendingTransaction(
+        state,
+        runItemsToReplace,
+      ),
+      alreadyPersistedCount,
+      persistedItemCount,
+      deferredItemIndexes: deferredRunItemIndexes,
+    });
+    await flushPendingSessionHistoryTransaction(session, state);
+    if (runCompaction) {
+      await runCompactionOnSession(
+        session,
+        lastResponseId,
+        state,
+        compactionMode,
+      );
+    }
+    return;
+  }
+  assertPersistableCompactionBoundary(compactedItems);
+  if (compactedItems[0]?.type === 'compaction') {
+    const previousItems = await getSessionItems(session, state._context);
+    await replaceSessionItemsWithRecovery(
+      session,
+      previousItems,
+      compactedItems,
+      state._context,
+    );
+  } else {
+    if (resumedSessionWritePreparation) {
+      await appendPreparedResumedSessionWrite({
+        session,
+        state,
+        preparation: resumedSessionWritePreparation,
+      });
+    } else {
+      await addSessionItems(
+        session,
+        sanitizedItems,
+        state._context,
+        getSessionCompactionState(session, state),
+      );
+    }
+  }
+  if (resumedSessionWritePreparation) {
+    commitPersistenceState();
+    if (runCompaction) {
+      markPendingApprovedToolInputCompaction(state);
+      await completePendingApprovedToolInputCompaction(session, state);
+    } else {
+      state._pendingSessionWrite = undefined;
+      clearPendingSessionWriteTerminalProducer(state);
+    }
+    return;
+  }
+  commitPersistenceState();
+  if (runCompaction) {
+    await runCompactionOnSession(
+      session,
+      lastResponseId,
+      state,
+      compactionMode,
+    );
+  }
+}
+
+async function flushPendingSessionHistoryTransaction(
+  session: Session | undefined,
+  state: RunState<any, any>,
+): Promise<void> {
+  const pending = state._pendingSessionHistoryTransaction;
+  if (!pending) {
+    return;
+  }
+  if (!isSessionHistoryTransactionAwareSession(session)) {
+    throw new UserError(
+      'A pending session history transaction requires the same transaction-aware session to resume safely.',
+    );
+  }
+  const boundSessionId = state._currentTurnSessionHistoryTransactionSessionId;
+  if (boundSessionId === undefined) {
+    throw new UserError(
+      'A pending session history transaction is missing its session binding.',
+    );
+  }
+  const sessionId = await session.getSessionId();
+  if (sessionId !== boundSessionId) {
+    throw new UserError(
+      'A pending session history transaction belongs to a different session and cannot be resumed safely.',
+    );
+  }
+
+  if (
+    state._currentTurnSessionHistoryTransactionCanReplaceAcceptedOutput ===
+    undefined
+  ) {
+    throw new UserError(
+      'A pending session history transaction is missing its accepted-output replacement authority.',
+    );
+  }
+  const transactionArgs = {
+    operationId: pending.operationId,
+    transaction: buildPendingSessionHistoryTransaction(state),
+  };
+  if (isRunContextAwareSession(session)) {
+    await session.applyHistoryTransaction(transactionArgs, state._context);
+  } else {
+    await session.applyHistoryTransaction(transactionArgs);
+  }
+  state._currentTurnPersistedItemCount = pending.persistedItemCount;
+  state._currentTurnDeferredSessionItemIndexes = new Set(
+    pending.deferredItemIndexes,
+  );
+  state._pendingSessionHistoryTransaction = undefined;
+  state._currentTurnSessionHistoryTransactionInputItems = [];
+  if (pending.transactionKind === 'accepted_replace') {
+    state._currentTurnBlockedSessionStartIndex = undefined;
+    state._currentTurnSessionHistoryTransactionSessionId = undefined;
+    state._currentTurnSessionReasoningItemIdPolicy = undefined;
+    state._currentTurnSessionHistoryTransactionInputItems = undefined;
+    state._currentTurnSessionHistoryTransactionCanReplaceAcceptedOutput =
+      undefined;
+  }
+}
+
+async function reconcileLegacyCompactionSessionItems(
+  session: Session,
+  pendingItems: AgentInputItem[],
+  runContext: RunContext<any>,
+): Promise<void> {
+  if (pendingItems.length === 0 || pendingItems[0]?.type !== 'compaction') {
+    throwLegacyCompactionReconciliationError();
+  }
+  assertPersistableCompactionBoundary(pendingItems);
+
+  const previousItems = await getSessionItems(session, runContext);
+  assertValidCompactionItems(trimToLatestCompaction(previousItems));
+  const comparablePreviousItems =
+    session.prepareHistoryItemsForPersistenceComparison?.(previousItems) ??
+    previousItems;
+  const comparablePendingItems =
+    session.prepareHistoryItemsForPersistenceComparison?.(pendingItems) ??
+    pendingItems;
+  const compactedComparablePreviousItems = trimToLatestCompaction(
+    comparablePreviousItems,
+  );
+  if (
+    compactedComparablePreviousItems.length === comparablePendingItems.length &&
+    agentItemRangeMatches(
+      compactedComparablePreviousItems,
+      comparablePendingItems,
+      0,
+    )
+  ) {
+    return;
+  }
+
+  const previouslyPersistedSuffix = comparablePendingItems.slice(1);
+  if (
+    !agentItemRangeMatches(
+      comparablePreviousItems,
+      previouslyPersistedSuffix,
+      comparablePreviousItems.length - previouslyPersistedSuffix.length,
+    )
+  ) {
+    throwLegacyCompactionReconciliationError();
+  }
+
+  await replaceSessionItemsWithRecovery(
+    session,
+    previousItems,
+    pendingItems,
+    runContext,
+  );
+}
+
+function assertPersistableCompactionBoundary(items: AgentInputItem[]): void {
+  assertValidCompactionItems(items);
+}
+
+function throwLegacyCompactionReconciliationError(): never {
+  throw new UserError(
+    'Run state cannot safely reconcile its restored compaction item with session history.',
+  );
+}
+
+async function replaceSessionItemsWithRecovery(
+  session: Session,
+  previousItems: AgentInputItem[],
+  replacementItems: AgentInputItem[],
+  runContext?: RunContext<any>,
+): Promise<void> {
+  assertValidCompactionItems(trimToLatestCompaction(previousItems));
+  assertValidCompactionItems(trimToLatestCompaction(replacementItems));
+  if (
+    replacementItems[0]?.type === 'compaction' &&
+    session.replaceHistoryWithCompaction
+  ) {
+    const comparablePreviousItems =
+      session.prepareHistoryItemsForPersistenceComparison?.(previousItems) ??
+      previousItems;
+    const comparableReplacementItems =
+      session.prepareHistoryItemsForPersistenceComparison?.(replacementItems) ??
+      replacementItems;
+    const compactedPreviousItems = trimToLatestCompaction(
+      comparablePreviousItems,
+    );
+    if (
+      compactedPreviousItems.length === comparableReplacementItems.length &&
+      agentItemRangeMatches(
+        compactedPreviousItems,
+        comparableReplacementItems,
+        0,
+      )
+    ) {
+      return;
+    }
+    if (runContext && isRunContextAwareSession(session)) {
+      await session.replaceHistoryWithCompaction(replacementItems, runContext);
+    } else {
+      await session.replaceHistoryWithCompaction(replacementItems);
+    }
+    return;
+  }
+
+  try {
+    await clearSession(session, runContext);
+    if (replacementItems.length > 0) {
+      await addSessionItems(session, replacementItems, runContext);
+    }
+  } catch (error) {
+    await restoreSessionItemsAfterFailedReplacement(
+      session,
+      previousItems,
+      error,
+      runContext,
+    );
+    throw error;
+  }
+}
+
+async function restoreSessionItemsAfterFailedReplacement(
+  session: Session,
+  previousItems: AgentInputItem[],
+  replacementError: unknown,
+  runContext?: RunContext<any>,
+): Promise<void> {
+  try {
+    const currentItems = await getSessionItems(session, runContext);
+    if (
+      currentItems.length === previousItems.length &&
+      agentItemRangeMatches(currentItems, previousItems, 0)
+    ) {
+      return;
+    }
+  } catch (inspectionError) {
+    logModelAndToolActionWarning(
+      logger,
+      'Failed to inspect session history after compaction replacement failed.',
+      inspectionError,
+    );
+  }
+
+  try {
+    await clearSession(session, runContext);
+    if (previousItems.length > 0) {
+      await addSessionItems(session, previousItems, runContext);
+    }
+  } catch (restoreError) {
+    logModelAndToolActionWarning(
+      logger,
+      'Failed to restore session history after compaction replacement failed.',
+      restoreError,
+    );
+    throw new SessionReconciliationRecoveryError(
+      replacementError,
+      restoreError,
+    );
+  }
+
+  logModelAndToolActionWarning(
+    logger,
+    'Restored session history after compaction replacement failed.',
+    replacementError,
+  );
 }
 
 async function runCompactionOnSession(
   session: Session | undefined,
   responseId: string | undefined,
   state: RunState<any, any>,
+  compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'],
 ): Promise<void> {
   if (!isOpenAIResponsesCompactionAwareSession(session)) {
     return;
@@ -675,28 +2565,50 @@ async function runCompactionOnSession(
   const store =
     state._lastModelSettings?.store ?? state._currentAgent.modelSettings?.store;
   const compactionArgs =
-    typeof responseId === 'undefined' && typeof store === 'undefined'
+    typeof responseId === 'undefined' &&
+    typeof store === 'undefined' &&
+    typeof compactionMode === 'undefined'
       ? undefined
       : {
           ...(typeof responseId === 'undefined' ? {} : { responseId }),
           ...(typeof store === 'undefined' ? {} : { store }),
+          ...(typeof compactionMode === 'undefined' ? {} : { compactionMode }),
         };
-  const compactionResult = await session.runCompaction(compactionArgs);
+  let compactionResult: OpenAIResponsesCompactionResult | null | void;
+  try {
+    compactionResult = isOpenAIResponsesCompactionOwnershipAwareSession(session)
+      ? await session.runCompaction(
+          compactionArgs,
+          state._context,
+          getSessionCompactionState(session, state)?.ownership ?? null,
+          getSessionCompactionState(session, state)?.modelExchange,
+        )
+      : isRunContextAwareSession(session)
+        ? await session.runCompaction(compactionArgs, state._context)
+        : await session.runCompaction(compactionArgs);
+  } catch (error) {
+    const usage = consumeModelFailureUsage(error);
+    if (usage) {
+      state._context.usage.add(usage);
+      getRunStateUsageRecorder(state)?.(usage);
+    }
+    throw error;
+  }
   if (!compactionResult) {
     return;
   }
   const usage = compactionResult.usage;
-  state._context.usage.add(
-    new Usage({
-      requests: 1,
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      totalTokens: usage.totalTokens,
-      inputTokensDetails: usage.inputTokensDetails,
-      outputTokensDetails: usage.outputTokensDetails,
-      requestUsageEntries: [usage],
-    }),
-  );
+  const usageIncrement = new Usage({
+    requests: 1,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+    inputTokensDetails: usage.inputTokensDetails,
+    outputTokensDetails: usage.outputTokensDetails,
+    requestUsageEntries: [usage],
+  });
+  state._context.usage.add(usageIncrement);
+  getRunStateUsageRecorder(state)?.(usageIncrement);
 }
 
 function buildItemFrequencyMap(

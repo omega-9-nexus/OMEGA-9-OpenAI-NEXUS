@@ -7,11 +7,14 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       run_ci: ${{ steps.filter.outputs.run_ci }}
     steps:
@@ -27,10 +30,20 @@ jobs:
               '.github/PULL_REQUEST_TEMPLATE/',
               '.github/codex/',
               '.husky/',
-              'integration-tests/',
+            ];
+            const CI_RELEVANT_PREFIXES = [
+              '.agents/skills/code-change-verification/',
+              'docs/src/scripts/',
             ];
 
             const isIgnoredPath = (path) => {
+              if (CI_RELEVANT_PREFIXES.some((prefix) => path.startsWith(prefix))) {
+                return false;
+              }
+              // Docs source and configuration also own executable checks.
+              if (path.startsWith('docs/') && /\.(?:[cm]?[jt]sx?|json)$/.test(path)) {
+                return false;
+              }
               if (IGNORED_PREFIXES.some((prefix) => path.startsWith(prefix))) {
                 return true;
               }
@@ -40,45 +53,52 @@ jobs:
               }
               return false;
             };
+            const changedPathsForFile = (file) =>
+              [file.filename, file.previous_filename].filter(
+                (path) => typeof path === 'string',
+              );
 
-            let changedFiles = [];
+            let files;
+            let complete = false;
 
-            if (context.eventName === 'pull_request') {
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: context.payload.pull_request.number,
-                per_page: 100,
-              });
-              changedFiles = files.map((file) => file.filename);
-            } else if (context.eventName === 'push') {
-              const before = context.payload.before;
-              const after = context.payload.after;
+            try {
+              if (context.eventName === 'pull_request') {
+                files = await github.paginate(github.rest.pulls.listFiles, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: context.payload.pull_request.number,
+                  per_page: 100,
+                });
+                // The pull request files API returns at most 3,000 files.
+                complete = files.length < 3000 &&
+                  files.length === context.payload.pull_request.changed_files;
+              } else if (context.eventName === 'push') {
+                const before = context.payload.before;
+                const after = context.payload.after;
 
-              if (!before || /^0+$/.test(before)) {
-                core.info('No comparable base commit found. Running CI by default.');
-                core.setOutput('run_ci', 'true');
-                return;
+                if (before && !/^0+$/.test(before) && after) {
+                  const comparison = await github.rest.repos.compareCommitsWithBasehead({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    basehead: `${before}...${after}`,
+                  });
+                  files = comparison.data.files;
+                  // Comparisons cap files at 300; divergent history is not an exact push diff.
+                  complete = comparison.data.status === 'ahead' &&
+                    Array.isArray(files) && files.length < 300;
+                }
               }
+            } catch (error) {
+              core.warning(`Could not determine changed files: ${error.message}`);
+            }
 
-              const comparison = await github.rest.repos.compareCommitsWithBasehead({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                basehead: `${before}...${after}`,
-              });
-              changedFiles = (comparison.data.files ?? []).map((file) => file.filename);
-            } else {
-              core.info(`Unsupported event "${context.eventName}". Running CI by default.`);
+            if (!complete || !files?.length) {
+              core.info('No complete, comparable changed-file list found. Running CI by default.');
               core.setOutput('run_ci', 'true');
               return;
             }
 
-            if (changedFiles.length === 0) {
-              core.info('No changed files detected. Running CI by default.');
-              core.setOutput('run_ci', 'true');
-              return;
-            }
-
+            const changedFiles = files.flatMap(changedPathsForFile);
             const relevantFiles = changedFiles.filter((path) => !isIgnoredPath(path));
             const runCi = relevantFiles.length > 0;
 
@@ -89,6 +109,7 @@ jobs:
   test:
     needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       NODE_OPTIONS: "--max_old_space_size=6144"
     strategy:
@@ -102,29 +123,35 @@ jobs:
         run: echo "Only docs/meta files changed. Marking test checks as successful without running CI."
       - name: Checkout repository
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
           run_install: false
       - name: Setup Node.js
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'pnpm'
       - name: Install dependencies
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm install
+      - name: Check released API against current source
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        run: pnpm api-contract:source
       - name: Build all packages
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm build:ci
       - name: Check generated declarations
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm -r -F "@openai/*" dist:check
+      - name: Check released API against build output
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        run: pnpm api-contract:dist
       - name: Run linter
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm lint
@@ -134,13 +161,46 @@ jobs:
       - name: Compile examples
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm -r build-check
+      - name: Run Prisma memory regression tests
+        if: ${{ needs.changes.outputs.run_ci == 'true' }}
+        run: pnpm --filter memory test:prisma
       - name: Run tests
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         run: pnpm test
+      - name: Check locally published API contract
+        if: ${{ needs.changes.outputs.run_ci == 'true' && matrix.node-version == '22' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm local-npm:reset
+          pnpm local-npm:start > /tmp/agents-verdaccio.log 2>&1 &
+          verdaccio_pid=$!
+          cleanup() {
+            kill "$verdaccio_pid" 2>/dev/null || true
+            wait "$verdaccio_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent http://localhost:4873/ > /dev/null; then
+              break
+            fi
+            if ! kill -0 "$verdaccio_pid" 2>/dev/null; then
+              cat /tmp/agents-verdaccio.log
+              exit 1
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://localhost:4873/ > /dev/null
+          pnpm local-npm:publish
+          pnpm test:integration:api-contract
+          cleanup
+          trap - EXIT
+          node -e "const net=require('node:net');const server=net.createServer();server.once('error',()=>process.exit(1));server.listen(4873,'127.0.0.1',()=>server.close());"
 
   windows-sandbox-paths:
     needs: changes
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       CI: "1"
       NODE_ENV: test
@@ -150,17 +210,17 @@ jobs:
         run: echo "Only docs/meta files changed. Marking Windows sandbox path checks as successful without running CI."
       - name: Checkout repository
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
           run_install: false
       - name: Setup Node.js
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 22
           cache: 'pnpm'
@@ -173,7 +233,7 @@ jobs:
       - name: Run Windows sandbox path tests
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         shell: bash
-        run: pnpm exec vitest --run --project "@openai/agents-core" packages/agents-core/test/sandboxWorkspacePaths.test.ts packages/agents-core/test/sandboxManifest.test.ts
+        run: pnpm exec vitest --run --project "@openai/agents-core" packages/agents-core/test/sandboxWorkspacePaths.test.ts packages/agents-core/test/sandboxManifest.test.ts packages/agents-core/test/sandboxNativePathGrants.test.ts
       - name: Run Windows remote path tests
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
         shell: bash
@@ -182,6 +242,7 @@ jobs:
   coverage:
     needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       NODE_OPTIONS: "--max_old_space_size=6144"
     steps:
@@ -190,17 +251,17 @@ jobs:
         run: echo "Only docs/meta files changed. Marking coverage check as successful without running CI."
       - name: Checkout repository
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Install pnpm
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
           run_install: false
       - name: Setup Node.js
         if: ${{ needs.changes.outputs.run_ci == 'true' }}
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 22
           cache: 'pnpm'

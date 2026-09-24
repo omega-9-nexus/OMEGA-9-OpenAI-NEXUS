@@ -1,5 +1,240 @@
 # @openai/agents-realtime
 
+## 0.18.0
+
+### Patch Changes
+
+- f3bfca2: fix: attribute Realtime turn completion to its response agent
+- Updated dependencies [b665b0e]
+- Updated dependencies [19d0b5f]
+- Updated dependencies [064fcb2]
+  - @openai/agents-core@0.18.0
+
+## 0.17.2
+
+### Patch Changes
+
+- Updated dependencies [8d1f019]
+  - @openai/agents-core@0.17.2
+
+## 0.17.1
+
+### Patch Changes
+
+- b55e89f: chore: organize Realtime session tool execution, approval, and timeout tests by responsibility.
+- a690858: fix: reject mcp_call, mcp_tool_call, and mcp_approval_request additions/updates in resetHistory with a UserError
+
+  Previously, adding a new MCP item in `resetHistory()` was silently ignored, while updating an existing MCP item sent `conversation.item.delete` without ever recreating it, permanently dropping the item from the live conversation and, after the server ack, from local history too. Neither case produced a warning. `resetHistory()` now throws before sending any client event when an MCP item would be added or updated, including a same-ID replacement that swaps an MCP item for a different item type; unchanged MCP items still no-op and explicit removals still send their delete as before.
+
+- b0bc62d: fix(realtime): keep guardrail feedback generation safe for non-JSON output info
+- Updated dependencies [dd1becb]
+- Updated dependencies [0b94437]
+- Updated dependencies [d7ed6b2]
+- Updated dependencies [b09622f]
+- Updated dependencies [6721ccd]
+- Updated dependencies [c15c3ac]
+- Updated dependencies [3261264]
+- Updated dependencies [9be3e39]
+- Updated dependencies [b4fa898]
+- Updated dependencies [8e862b3]
+- Updated dependencies [05e5851]
+- Updated dependencies [0b949bc]
+- Updated dependencies [c0a6718]
+- Updated dependencies [b1a41cf]
+- Updated dependencies [5c3c3b4]
+- Updated dependencies [cd5a2c8]
+- Updated dependencies [e668ea1]
+- Updated dependencies [eb690a4]
+- Updated dependencies [c3bfb2c]
+- Updated dependencies [d364ef2]
+- Updated dependencies [0035d33]
+- Updated dependencies [d19101e]
+- Updated dependencies [a9e3214]
+- Updated dependencies [92d1d9c]
+- Updated dependencies [2dc21b6]
+  - @openai/agents-core@0.17.1
+
+## 0.17.0
+
+### Patch Changes
+
+- Updated dependencies [33fe55c]
+  - @openai/agents-core@0.17.0
+
+## 0.16.1
+
+### Patch Changes
+
+- Updated dependencies [2896600]
+- Updated dependencies [acedac3]
+- Updated dependencies [b93163b]
+- Updated dependencies [8ece061]
+- Updated dependencies [937fb98]
+- Updated dependencies [861ba39]
+- Updated dependencies [f4bd821]
+- Updated dependencies [51fb859]
+- Updated dependencies [e3aaeea]
+  - @openai/agents-core@0.16.1
+
+## 0.16.0
+
+### Minor Changes
+
+- b727790: feat: add scripted model, sandbox session, and Realtime testing utilities
+
+### Patch Changes
+
+- 2918ec0: fix: reject unsupported assistant audio history replay before remote history mutation
+- d85dd2c: fix: fall back to 24kHz PCM for non-finite realtime audio rates
+- aa6dd2d: feat: support Standard Schema tool inputs and structured agent outputs
+- Updated dependencies [bedb045]
+- Updated dependencies [442cedb]
+- Updated dependencies [ede1fb9]
+- Updated dependencies [f639953]
+- Updated dependencies [e2cbca8]
+- Updated dependencies [c5eda7e]
+- Updated dependencies [d4ef614]
+- Updated dependencies [77343dd]
+- Updated dependencies [b727790]
+- Updated dependencies [200c20e]
+- Updated dependencies [85a5ddb]
+- Updated dependencies [d385c10]
+- Updated dependencies [aa6dd2d]
+- Updated dependencies [d7fd0cf]
+- Updated dependencies [26bc638]
+  - @openai/agents-core@0.16.0
+
+## 0.15.0
+
+### Patch Changes
+
+- d1c585d: feat: support React Native package conditions for portable core and Realtime shims
+- 1f617f9: fix: bind tool approvals and completed replays to canonical invocations
+- 49fe593: feat: support GA Realtime transcription options in session configuration
+- 1a3d6e6: fix(agents-realtime): accept `{ type: "duration", seconds }` usage on `conversation.item.input_audio_transcription.completed` so `whisper-1` (duration-billed) transcripts no longer fall through to the generic-event path and skip the typed emit and retrieve fallback
+- 21ec503: fix(realtime): keep a caller-supplied WebRTC media stream alive on close
+
+  `OpenAIRealtimeWebRTC.close()` no longer stops the tracks of a `mediaStream` passed in through the transport options. That stream now stays owned by the application, so it remains usable for a level meter, a recorder, or a later reconnect, and the application is responsible for calling `stop()` on its tracks when it is done with it. A microphone the transport opens itself, when `mediaStream` is omitted, is still stopped by `close()` as before.
+
+  `close()` leaves the mute state alone. A caller-supplied track keeps whatever `enabled` value it had, and `muted` keeps reporting what it reported before the close, matching the default microphone path.
+
+- d48b2b0: fix: scope persistent hosted MCP approvals by server and tool identity
+- Updated dependencies [00def07]
+- Updated dependencies [d1c585d]
+- Updated dependencies [ba85cda]
+- Updated dependencies [daefc63]
+- Updated dependencies [2ce5c25]
+- Updated dependencies [398a592]
+- Updated dependencies [75af3ee]
+- Updated dependencies [1f617f9]
+- Updated dependencies [442cfe3]
+- Updated dependencies [d308e1d]
+- Updated dependencies [09d5065]
+- Updated dependencies [41f5011]
+- Updated dependencies [81e0066]
+- Updated dependencies [c122399]
+- Updated dependencies [5b5a7cb]
+- Updated dependencies [9b97dd2]
+- Updated dependencies [8249c45]
+- Updated dependencies [e006790]
+- Updated dependencies [512f340]
+- Updated dependencies [066a03c]
+- Updated dependencies [b7cb351]
+- Updated dependencies [d48b2b0]
+- Updated dependencies [96201ba]
+- Updated dependencies [c7a91e6]
+  - @openai/agents-core@0.15.0
+
+## 0.14.3
+
+### Patch Changes
+
+- 00bfb9d: fix: clean up failed Realtime connection attempts
+- a94f376: fix: accept status-less and incomplete Realtime conversation message items (#1571)
+- 73cce94: fix: apply realtime output guardrails to text deltas
+- Updated dependencies [31bc820]
+- Updated dependencies [90781d8]
+- Updated dependencies [08169df]
+- Updated dependencies [1154aa0]
+- Updated dependencies [15ac711]
+- Updated dependencies [59fa3fc]
+- Updated dependencies [2d5d040]
+- Updated dependencies [427331f]
+- Updated dependencies [4bb80e4]
+- Updated dependencies [78f8581]
+- Updated dependencies [b4a90f9]
+- Updated dependencies [9416c96]
+- Updated dependencies [f431475]
+- Updated dependencies [9cbba54]
+- Updated dependencies [0f9b12e]
+- Updated dependencies [92a0809]
+- Updated dependencies [1eaa425]
+  - @openai/agents-core@0.14.3
+
+## 0.14.2
+
+### Patch Changes
+
+- a835a59: fix: preserve raw Realtime server event payloads
+- Updated dependencies [e8de524]
+- Updated dependencies [b4b8b21]
+- Updated dependencies [7255289]
+- Updated dependencies [25e1cf0]
+  - @openai/agents-core@0.14.2
+
+## 0.14.1
+
+### Patch Changes
+
+- Updated dependencies [e4158f1]
+- Updated dependencies [73abbdc]
+- Updated dependencies [48094d0]
+- Updated dependencies [58e3a43]
+  - @openai/agents-core@0.14.1
+
+## 0.14.0
+
+### Minor Changes
+
+- 67e9733: feat: disable sensitive model and tool data logging by default with a programmatic opt-in
+
+### Patch Changes
+
+- 457166e: fix: redact sensitive tool and model data from error logs
+- 02ef342: feat: add Programmatic Tool Calling with caller-aware replay, runtime-validated Zod outputs, configuration preflight, examples, and explicit unsupported-adapter errors
+- efdd60e: fix: fail closed when dynamic tool approval receives invalid arguments
+- fa7c36f: fix: honor sensitive logging flags across runtime error and payload paths
+- Updated dependencies [f7771c1]
+- Updated dependencies [457166e]
+- Updated dependencies [b907917]
+- Updated dependencies [02ef342]
+- Updated dependencies [b45fd21]
+- Updated dependencies [efdd60e]
+- Updated dependencies [e4f3293]
+- Updated dependencies [fa7c36f]
+- Updated dependencies [67e9733]
+- Updated dependencies [a3092ca]
+- Updated dependencies [68cc86b]
+- Updated dependencies [4461a35]
+- Updated dependencies [84aed6e]
+  - @openai/agents-core@0.14.0
+
+## 0.13.5
+
+### Patch Changes
+
+- Updated dependencies [2437c35]
+- Updated dependencies [72ca4bc]
+- Updated dependencies [f1ae0b4]
+  - @openai/agents-core@0.13.5
+
+## 0.13.4
+
+### Patch Changes
+
+- Updated dependencies [a1670ce]
+  - @openai/agents-core@0.13.4
+
 ## 0.13.3
 
 ### Patch Changes

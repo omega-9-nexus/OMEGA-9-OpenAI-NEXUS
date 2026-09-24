@@ -1,7 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { setTracingDisabled, withTrace } from '@openai/agents-core';
+import {
+  Agent,
+  ModelRefusalError,
+  Runner,
+  setTracingDisabled,
+  withTrace,
+} from '@openai/agents-core';
 import * as AgentsCore from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '../src/openaiChatCompletionsModel';
+import { CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR } from '../src/openaiChatCompletionsTruncation';
 import { HEADERS } from '../src/defaults';
 
 type ChunkDelta = {
@@ -143,6 +150,116 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
     });
   });
 
+  it('surfaces an empty content-filter terminal to the runner as a refusal', async () => {
+    const create = vi.fn().mockImplementation(async () => ({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          id: 'filtered-response',
+          created: 0,
+          model: 'gpt-stream',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }],
+        } as any;
+      },
+    }));
+    const client = {
+      chat: { completions: { create } },
+      baseURL: 'https://example',
+    };
+    const model = new OpenAIChatCompletionsModel(client as any, 'gpt-stream');
+    const agent = new Agent({ name: 'Filtered agent', model });
+
+    const result = await new Runner().run(agent, 'hello', {
+      stream: true,
+      maxTurns: 2,
+    });
+    const consume = async () => {
+      for await (const _event of result) {
+        // Consume the stream.
+      }
+    };
+
+    const error = await consume().then(
+      () => undefined,
+      (caught) => caught,
+    );
+    expect(error).toBeInstanceOf(ModelRefusalError);
+    expect(error).toMatchObject({
+      refusal: "Response withheld by the provider's content filter.",
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves usage reported on a non-final chunk when the terminal chunk has no usage', async () => {
+    // Some OpenAI-compatible providers or gateways may emit a later chunk
+    // without usage after reporting usage: usage arrives on a non-final
+    // chunk and the terminal chunk carries no usage of its own.
+    const stream = {
+      async *[Symbol.asyncIterator]() {
+        yield makeChunk({ content: 'Hello' });
+        yield makeChunk(
+          { content: ' world' },
+          {
+            prompt_tokens: 17,
+            completion_tokens: 4,
+            total_tokens: 21,
+          },
+        );
+        // Terminal chunk: finish_reason is set but there is no usage field.
+        yield {
+          id: 'res-stream',
+          created: 0,
+          model: 'gpt-stream',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        } as any;
+      },
+    };
+
+    const create = vi.fn().mockResolvedValue(stream);
+    const client = {
+      chat: { completions: { create } },
+      baseURL: 'https://openai-compatible.example/v1',
+    };
+
+    const model = new OpenAIChatCompletionsModel(client as any, 'gpt-stream');
+    const events: any[] = [];
+
+    const request: any = {
+      input: 'hi there',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: undefined,
+    };
+
+    for await (const event of model.getStreamedResponse(request)) {
+      events.push(event);
+    }
+
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+      { headers: HEADERS, signal: undefined },
+    );
+
+    const finalEvent = events.find((ev) => ev.type === 'response_done');
+    expect(finalEvent).toBeDefined();
+    // The usage reported mid-stream must survive the terminal usage-less
+    // chunk instead of being reset to zero.
+    expect(finalEvent.response.usage).toEqual({
+      inputTokens: 17,
+      outputTokens: 4,
+      totalTokens: 21,
+      inputTokensDetails: { cached_tokens: 0 },
+      outputTokensDetails: { reasoning_tokens: 0 },
+    });
+  });
+
   it('stores a chat-completion shaped choice in generation spans for streaming traces', async () => {
     setTracingDisabled(false);
     const createGenerationSpanSpy = vi.spyOn(
@@ -259,6 +376,279 @@ describe('OpenAIChatCompletionsModel streaming scenarios', () => {
         prompt_tokens: 3,
         completion_tokens: 6,
         total_tokens: 9,
+      });
+    } finally {
+      createGenerationSpanSpy.mockRestore();
+      setTracingDisabled(true);
+    }
+  });
+
+  it('records response, usage, and error evidence for a truncated empty stream', async () => {
+    setTracingDisabled(false);
+    const createGenerationSpanSpy = vi.spyOn(
+      AgentsCore,
+      'createGenerationSpan',
+    );
+
+    try {
+      const stream = {
+        async *[Symbol.asyncIterator]() {
+          yield makeChunk(
+            {},
+            {
+              prompt_tokens: 11,
+              completion_tokens: 7,
+              total_tokens: 18,
+              prompt_tokens_details: { cached_tokens: 2 },
+              completion_tokens_details: { reasoning_tokens: 6 },
+            },
+          );
+          yield {
+            ...makeChunk({}),
+            choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
+          } as any;
+        },
+      };
+
+      const create = vi.fn().mockResolvedValue(stream);
+      const client = {
+        chat: { completions: { create } },
+        baseURL: 'https://example',
+      };
+      const model = new OpenAIChatCompletionsModel(client as any, 'gpt-stream');
+      const request: any = {
+        input: 'hello',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+        signal: undefined,
+      };
+
+      const error = await withTrace('truncated-stream-trace', async () => {
+        for await (const _event of model.getStreamedResponse(request)) {
+          // Drain.
+        }
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AgentsCore.ModelBehaviorError);
+      expect(error).toMatchObject({
+        unsafeToReplay: true,
+        responseStarted: true,
+      });
+      const generationSpan = createGenerationSpanSpy.mock.results
+        .map((result) => result.value as AgentsCore.Span<any>)
+        .find((span) => span?.spanData?.type === 'generation');
+      expect(generationSpan?.spanData.output?.[0]).toMatchObject({
+        choices: [],
+        usage: {
+          prompt_tokens: 11,
+          completion_tokens: 7,
+          total_tokens: 18,
+        },
+      });
+      expect(generationSpan?.spanData.usage).toEqual({
+        requests: 1,
+        input_tokens: 11,
+        output_tokens: 7,
+        total_tokens: 18,
+        input_tokens_details: { cached_tokens: 2 },
+        output_tokens_details: { reasoning_tokens: 6 },
+      });
+      expect(generationSpan?.error).toMatchObject({
+        message: 'Error streaming response',
+        data: { error: expect.stringContaining("finish_reason='length'") },
+      });
+    } finally {
+      createGenerationSpanSpy.mockRestore();
+      setTracingDisabled(true);
+    }
+  });
+
+  it.each([
+    [
+      'reported',
+      { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+      { requests: 1, inputTokens: 11, outputTokens: 7, totalTokens: 18 },
+    ],
+    [
+      'omitted',
+      undefined,
+      { requests: 1, inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    ],
+  ])(
+    'records failed usage when streamed usage is %s',
+    async (_label, usage, expectedUsage) => {
+      const stream = {
+        async *[Symbol.asyncIterator]() {
+          yield makeChunk({}, usage);
+          yield {
+            ...makeChunk({}),
+            choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
+          } as any;
+        },
+      };
+      const create = vi.fn().mockResolvedValue(stream);
+      const model = new OpenAIChatCompletionsModel(
+        {
+          chat: { completions: { create } },
+          baseURL: 'https://example',
+        } as any,
+        'gpt-stream',
+      );
+      const agent = new Agent({ name: 'Truncated stream agent', model });
+      const result = await new Runner().run(agent, 'hello', { stream: true });
+
+      const error = await (async () => {
+        try {
+          for await (const _event of result) {
+            // Consume the stream.
+          }
+        } catch (caught) {
+          return caught;
+        }
+        return undefined;
+      })();
+
+      expect(error).toBeInstanceOf(AgentsCore.ModelBehaviorError);
+      expect(result.state.usage).toMatchObject(expectedUsage);
+      expect(create).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not classify a same-message iterator error as terminal truncation', async () => {
+    setTracingDisabled(false);
+    const createGenerationSpanSpy = vi.spyOn(
+      AgentsCore,
+      'createGenerationSpan',
+    );
+
+    try {
+      const iteratorError = new AgentsCore.ModelBehaviorError(
+        CHAT_COMPLETIONS_EMPTY_TRUNCATION_ERROR,
+      );
+      const stream = {
+        async *[Symbol.asyncIterator]() {
+          yield makeChunk(
+            {},
+            {
+              prompt_tokens: 11,
+              completion_tokens: 7,
+              total_tokens: 18,
+            },
+          );
+          yield {
+            ...makeChunk({}),
+            choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
+          } as any;
+          throw iteratorError;
+        },
+      };
+      const create = vi.fn().mockResolvedValue(stream);
+      const model = new OpenAIChatCompletionsModel(
+        {
+          chat: { completions: { create } },
+          baseURL: 'https://example',
+        } as any,
+        'gpt-stream',
+      );
+      const request: any = {
+        input: 'hello',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+        signal: undefined,
+      };
+
+      const error = await withTrace('same-message-iterator-error', async () => {
+        for await (const _event of model.getStreamedResponse(request)) {
+          // Drain.
+        }
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBe(iteratorError);
+      expect(error).not.toHaveProperty('unsafeToReplay');
+      expect(error).not.toHaveProperty('responseStarted');
+      const generationSpan = createGenerationSpanSpy.mock.results
+        .map((result) => result.value as AgentsCore.Span<any>)
+        .find((span) => span?.spanData?.type === 'generation');
+      expect(generationSpan?.spanData.output).toBeUndefined();
+      expect(generationSpan?.spanData.usage).toBeUndefined();
+    } finally {
+      createGenerationSpanSpy.mockRestore();
+      setTracingDisabled(true);
+    }
+  });
+
+  it('does not synthesize terminal trace evidence for malformed streamed audio', async () => {
+    setTracingDisabled(false);
+    const createGenerationSpanSpy = vi.spyOn(
+      AgentsCore,
+      'createGenerationSpan',
+    );
+
+    try {
+      const stream = {
+        async *[Symbol.asyncIterator]() {
+          yield {
+            ...makeChunk({}),
+            choices: [
+              {
+                index: 0,
+                delta: { audio: 'not-an-object' },
+                finish_reason: null,
+              },
+            ],
+            usage: {
+              prompt_tokens: 11,
+              completion_tokens: 7,
+              total_tokens: 18,
+            },
+          } as any;
+        },
+      };
+
+      const create = vi.fn().mockResolvedValue(stream);
+      const client = {
+        chat: { completions: { create } },
+        baseURL: 'https://example',
+      };
+      const model = new OpenAIChatCompletionsModel(client as any, 'gpt-stream');
+      const request: any = {
+        input: 'hello',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+        signal: undefined,
+      };
+
+      const error = await withTrace('malformed-audio-trace', async () => {
+        for await (const _event of model.getStreamedResponse(request)) {
+          // Drain.
+        }
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(AgentsCore.ModelBehaviorError);
+      expect((error as Error).message).toContain(
+        'expected delta.audio to be an object',
+      );
+      const generationSpan = createGenerationSpanSpy.mock.results
+        .map((result) => result.value as AgentsCore.Span<any>)
+        .find((span) => span?.spanData?.type === 'generation');
+      expect(generationSpan?.spanData.output).toBeUndefined();
+      expect(generationSpan?.spanData.usage).toBeUndefined();
+      expect(generationSpan?.error).toMatchObject({
+        message: 'Error streaming response',
+        data: {
+          error: expect.stringContaining(
+            'expected delta.audio to be an object',
+          ),
+        },
       });
     } finally {
       createGenerationSpanSpy.mockRestore();

@@ -1,6 +1,7 @@
 import { UserError, type ToolOutputImage } from '@openai/agents-core';
 import { loadEnv } from '@openai/agents-core/_shims';
 import {
+  cloneManifest,
   Manifest,
   SandboxArchiveError,
   SandboxMountError,
@@ -11,6 +12,7 @@ import {
   type SandboxClient,
   type SandboxClientCreateArgs,
   type SandboxClientOptions,
+  type SandboxPreservedSessionReuseOptions,
   type SandboxArchiveLimits,
   type SandboxConcurrencyLimits,
   type ExposedPortEndpoint,
@@ -28,9 +30,16 @@ import {
   validateSandboxArchiveLimits,
 } from '@openai/agents-core/sandbox';
 import {
+  NON_RESUMABLE_MOUNT_AUTHORITY_KEY,
+  stableJsonStringify,
+  withExclusiveSandboxManifestMutation,
+} from '@openai/agents-core/sandbox/internal';
+import {
   assertTarWorkspacePersistence,
+  createEmptyWorkspaceTarArchive,
   toWorkspaceArchiveBytes,
   validateWorkspaceTarArchive,
+  workspaceTarProtectedPaths,
 } from '../shared/archive';
 import { RemoteSandboxEditor } from '../shared/editor';
 import {
@@ -56,11 +65,16 @@ import {
 } from '../shared/output';
 import { assertConfiguredExposedPort } from '../shared/ports';
 import {
+  probeRemoteSandboxDirectoryExists,
+  probeRemoteSandboxPathExists,
+} from '../shared/pathProbe';
+import {
   addPtyWebSocketListener,
   appendPtyOutput,
+  closePtyWebSocket,
   createPtyProcessEntry,
   formatPtyExecUpdate,
-  markPtyDone,
+  closePtyOutput,
   openPtyWebSocket,
   PtyProcessRegistry,
   shellCommandForPty,
@@ -85,10 +99,12 @@ import {
   manifestMaterializationOptionsWithRunAs,
   readRunAsRemoteFile,
   runAsRemotePathExists,
+  runAsRemoteDirectoryExists,
   sandboxUserShellCommand,
 } from '../shared/runAs';
 import {
-  deserializeRemoteSandboxSessionStateValues,
+  assertRemoteSandboxSessionStateCanResume,
+  rehydrateRemoteSandboxSessionStateValues,
   serializeRemoteSandboxSessionState,
 } from '../shared/sessionState';
 import {
@@ -257,55 +273,56 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     const start = Date.now();
     const entry = createPtyProcessEntry({ tty: true });
     let readyPromise: Promise<void> = Promise.resolve();
+    let disposeReadyWait = () => {};
     let removeMessageListener = () => {};
-    const socket = await openPtyWebSocket({
-      url: buildCloudflarePtyWebSocketUrl(this.state),
-      providerName: 'CloudflareSandboxClient',
-      headers: buildCloudflarePtyWebSocketHeaders(this.apiKey),
-      headersUnsupportedUrl: buildCloudflarePtyWebSocketUrl(
-        this.state,
-        this.apiKey,
-      ),
-      configure: (pendingSocket) => {
-        removeMessageListener = addPtyWebSocketListener(
-          pendingSocket,
-          'message',
-          (event) => handleCloudflarePtyMessage(entry, event),
-        );
-        readyPromise = waitForCloudflarePtyReady(pendingSocket);
-        readyPromise.catch(() => {});
-      },
-    });
-    const removeCloseListener = addPtyWebSocketListener(socket, 'close', () => {
-      if (!entry.done) {
-        markPtyDone(entry);
-      }
-    });
-    const removeErrorListener = addPtyWebSocketListener(socket, 'error', () => {
-      if (!entry.done) {
-        markPtyDone(entry, 1);
-      }
-    });
-
-    try {
-      await readyPromise;
-    } catch (error) {
-      socket.close();
-      throw error;
-    }
-
-    entry.sendInput = async (chars) => {
-      socket.send(new TextEncoder().encode(chars));
-    };
-    entry.terminate = async () => {
-      removeMessageListener();
-      removeCloseListener();
-      removeErrorListener();
-      socket.close();
-    };
+    let removeCloseListener = () => {};
+    let removeErrorListener = () => {};
+    let socket: PtyWebSocket | undefined;
     let registered = false;
     let sessionId: number;
     try {
+      socket = await openPtyWebSocket({
+        url: buildCloudflarePtyWebSocketUrl(this.state),
+        providerName: 'CloudflareSandboxClient',
+        headers: buildCloudflarePtyWebSocketHeaders(this.apiKey),
+        headersUnsupportedUrl: buildCloudflarePtyWebSocketUrl(
+          this.state,
+          this.apiKey,
+        ),
+        configure: (pendingSocket) => {
+          removeMessageListener = addPtyWebSocketListener(
+            pendingSocket,
+            'message',
+            (event) => handleCloudflarePtyMessage(entry, event),
+          );
+          const readyWait = waitForCloudflarePtyReady(pendingSocket);
+          readyPromise = readyWait.promise;
+          disposeReadyWait = readyWait.dispose;
+          readyPromise.catch(() => {});
+        },
+      });
+      const openedSocket = socket;
+      removeCloseListener = addPtyWebSocketListener(socket, 'close', () => {
+        if (!entry.outputClosed) {
+          closePtyOutput(entry, entry.exitCode);
+        }
+      });
+      removeErrorListener = addPtyWebSocketListener(socket, 'error', () => {
+        if (!entry.outputClosed) {
+          closePtyOutput(entry, entry.exitCode ?? 1);
+        }
+      });
+      await readyPromise;
+
+      entry.sendInput = async (chars) => {
+        openedSocket.send(new TextEncoder().encode(chars));
+      };
+      entry.terminate = async () => {
+        removeMessageListener();
+        removeCloseListener();
+        removeErrorListener();
+        openedSocket.close();
+      };
       const command = shellCommandForPty({
         ...args,
         cmd: sandboxUserShellCommand(
@@ -325,11 +342,16 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       if (registeredProcess.pruned) {
         await registeredProcess.pruned.terminate?.().catch(() => {});
       }
-    } catch (error) {
+    } finally {
+      disposeReadyWait();
       if (!registered) {
-        await entry.terminate?.().catch(() => {});
+        removeMessageListener();
+        removeCloseListener();
+        removeErrorListener();
+        if (socket) {
+          await closePtyWebSocket(socket).catch(() => {});
+        }
       }
-      throw error;
     }
 
     return await formatPtyExecUpdate({
@@ -376,15 +398,56 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
   async pathExists(path: string, runAs?: string): Promise<boolean> {
     const absolutePath = await this.resolveRemotePath(path);
     if (!runAs) {
-      const result = await this.execShell(
-        `test -e ${shellQuote(absolutePath)}`,
-      );
-      return result.exitCode === 0;
+      return await probeRemoteSandboxPathExists({
+        providerName: 'CloudflareSandboxClient',
+        providerId: 'cloudflare',
+        path: absolutePath,
+        runCommand: async (command) => {
+          const result = await this.execShell(command);
+          return {
+            status: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+        },
+      });
     }
     return await runAsRemotePathExists(
       absolutePath,
       runAs,
       this.runAsCommandRunner.bind(this),
+      {
+        providerName: 'CloudflareSandboxClient',
+        providerId: 'cloudflare',
+      },
+    );
+  }
+
+  async directoryExists(path: string, runAs?: string): Promise<boolean> {
+    const absolutePath = await this.resolveRemotePath(path);
+    if (!runAs) {
+      return await probeRemoteSandboxDirectoryExists({
+        providerName: 'CloudflareSandboxClient',
+        providerId: 'cloudflare',
+        path: absolutePath,
+        runCommand: async (command) => {
+          const result = await this.execShell(command);
+          return {
+            status: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+        },
+      });
+    }
+    return await runAsRemoteDirectoryExists(
+      absolutePath,
+      runAs,
+      this.runAsCommandRunner.bind(this),
+      {
+        providerName: 'CloudflareSandboxClient',
+        providerId: 'cloudflare',
+      },
     );
   }
 
@@ -429,6 +492,15 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
   }
 
   async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
+    const entry = structuredClone(args.entry);
+    return await withExclusiveSandboxManifestMutation(this.state, async () =>
+      this.materializeEntryExclusive({ ...args, entry }),
+    );
+  }
+
+  private async materializeEntryExclusive(
+    args: MaterializeEntryArgs,
+  ): Promise<void> {
     assertSandboxEntryMetadataSupported(
       'CloudflareSandboxClient',
       args.path,
@@ -462,6 +534,16 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
   }
 
   async applyManifest(manifest: Manifest, runAs?: string): Promise<void> {
+    const manifestSnapshot = cloneManifest(manifest);
+    return await withExclusiveSandboxManifestMutation(this.state, async () =>
+      this.applyManifestExclusive(manifestSnapshot, runAs),
+    );
+  }
+
+  private async applyManifestExclusive(
+    manifest: Manifest,
+    runAs?: string,
+  ): Promise<void> {
     assertCloudflareManifestRoot(manifest);
     assertSandboxManifestMetadataSupported(
       'CloudflareSandboxClient',
@@ -501,6 +583,14 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     const mountPath = await this.resolveRemotePath(args.mountPath, {
       forWrite: true,
     });
+    await this.mountBucketAtResolvedPath({ ...args, mountPath });
+  }
+
+  private async mountBucketAtResolvedPath(args: {
+    bucket: string;
+    mountPath: string;
+    options: CloudflareBucketMountRequestOptions;
+  }): Promise<void> {
     const response = await this.fetch(
       `/v1/sandbox/${this.state.sandboxId}/mount`,
       {
@@ -510,7 +600,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         },
         body: JSON.stringify({
           bucket: args.bucket,
-          mountPath,
+          mountPath: args.mountPath,
           options: args.options,
         }),
       },
@@ -519,7 +609,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       throw await cloudflareMountError({
         response,
         message: 'Cloudflare bucket mount failed.',
-        mountPath,
+        mountPath: args.mountPath,
         bucket: args.bucket,
       });
     }
@@ -552,10 +642,11 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
 
   async persistWorkspace(): Promise<Uint8Array> {
     assertTarWorkspacePersistence('CloudflareSandboxClient', 'tar');
-    const excludes = [...this.state.manifest.ephemeralPersistencePaths()]
-      .filter((path) => path.length > 0)
-      .sort((left, right) => left.localeCompare(right))
-      .join(',');
+    const protectedPaths = workspaceTarProtectedPaths(this.state.manifest);
+    if (protectedPaths.includes('')) {
+      return createEmptyWorkspaceTarArchive();
+    }
+    const excludes = protectedPaths.join(',');
     const response = await this.fetch(
       `/v1/sandbox/${this.state.sandboxId}/persist${
         excludes ? `?excludes=${encodeURIComponent(excludes)}` : ''
@@ -590,6 +681,7 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     const archive = toWorkspaceArchiveBytes(data);
     validateWorkspaceTarArchive(archive, {
       allowExternalSymlinkTargets: false,
+      rejectRelPaths: workspaceTarProtectedPaths(this.state.manifest),
       archiveLimits:
         options.archiveLimits === undefined
           ? this.archiveLimits
@@ -701,16 +793,19 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
       );
     }
     const config = buildCloudflareBucketMountConfig(entry);
-    await this.mountBucket({
+    await this.mountBucketAtResolvedPath({
       bucket: config.bucketName,
-      mountPath: entry.mountPath ?? absolutePath,
+      mountPath: absolutePath,
       options: cloudflareBucketMountRequestOptions(config),
     });
   }
 
-  private async execShell(
-    shellCommand: string,
-  ): Promise<{ exitCode: number; output: string }> {
+  private async execShell(shellCommand: string): Promise<{
+    exitCode: number;
+    output: string;
+    stdout: string;
+    stderr: string;
+  }> {
     const response = await this.fetch(
       `/v1/sandbox/${this.state.sandboxId}/exec`,
       {
@@ -853,6 +948,8 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     return {
       exitCode: exitCode ?? 1,
       output,
+      stdout,
+      stderr,
     };
   }
 
@@ -865,8 +962,8 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
     );
     return {
       status: result.exitCode,
-      stdout: result.output,
-      stderr: '',
+      stdout: result.stdout,
+      stderr: result.stderr,
     };
   }
 
@@ -999,8 +1096,8 @@ export class CloudflareSandboxSession implements SandboxSession<CloudflareSandbo
         const result = await this.execShell(command);
         return {
           status: result.exitCode,
-          stdout: result.output,
-          stderr: '',
+          stdout: result.stdout,
+          stderr: result.stderr,
         };
       },
     });
@@ -1017,10 +1114,27 @@ export class CloudflareSandboxClient implements SandboxClient<
   CloudflareSandboxSessionState
 > {
   readonly backendId = 'cloudflare';
+  readonly serializedSessionStateRequiresFreshCreation = true;
   private readonly options: Partial<CloudflareSandboxClientOptions>;
+  private readonly deserializedSessionStates =
+    new WeakSet<CloudflareSandboxSessionState>();
 
   constructor(options: Partial<CloudflareSandboxClientOptions> = {}) {
     this.options = options;
+  }
+
+  canReusePreservedOwnedSession(
+    state: CloudflareSandboxSessionState,
+    options: SandboxPreservedSessionReuseOptions<CloudflareSandboxClientOptions> = {},
+  ): boolean {
+    const resolvedOptions = {
+      ...this.options,
+      ...options.clientOptions,
+    };
+    return (
+      stableJsonStringify(state.mounts ?? []) ===
+      stableJsonStringify(resolvedOptions.mounts ?? [])
+    );
   }
 
   async create(
@@ -1154,7 +1268,16 @@ export class CloudflareSandboxClient implements SandboxClient<
   async serializeSessionState(
     state: CloudflareSandboxSessionState,
   ): Promise<Record<string, unknown>> {
-    return serializeRemoteSandboxSessionState(state);
+    const { mounts: _mounts, ...persistentState } = state;
+    return serializeRemoteSandboxSessionState(
+      {
+        ...persistentState,
+        ...(state.mounts?.length
+          ? { [NON_RESUMABLE_MOUNT_AUTHORITY_KEY]: true }
+          : {}),
+      },
+      state,
+    );
   }
 
   canPersistOwnedSessionState(): boolean {
@@ -1164,8 +1287,8 @@ export class CloudflareSandboxClient implements SandboxClient<
   async deserializeSessionState(
     state: Record<string, unknown>,
   ): Promise<CloudflareSandboxSessionState> {
-    const baseState = deserializeRemoteSandboxSessionStateValues(state);
-    return {
+    const baseState = await rehydrateRemoteSandboxSessionStateValues(state);
+    const deserializedState: CloudflareSandboxSessionState = {
       ...state,
       ...baseState,
       workerUrl: readString(state, 'workerUrl'),
@@ -1186,11 +1309,19 @@ export class CloudflareSandboxClient implements SandboxClient<
       }),
       mounts: readOptionalRecordArray(state.mounts),
     };
+    this.deserializedSessionStates.add(deserializedState);
+    return deserializedState;
   }
 
   async resume(
     state: CloudflareSandboxSessionState,
   ): Promise<CloudflareSandboxSession> {
+    if (this.deserializedSessionStates.has(state)) {
+      throw new UserError(
+        'CloudflareSandboxClient cannot safely resume persisted session state. Create a fresh sandbox from current trusted options.',
+      );
+    }
+    assertRemoteSandboxSessionStateCanResume(state);
     const sandboxId = normalizeCloudflarePersistedSandboxId(
       (state as Record<string, unknown>).sandboxId,
     );
@@ -1233,7 +1364,7 @@ function buildShellCommand(
     assertShellEnvironmentName(key);
     return `export ${key}=${shellQuote(value)}`;
   });
-  return [`cd ${shellQuote(cwd)}`, ...exports, command].join(' && ');
+  return `cd ${shellQuote(cwd)} || exit $?\n${[...exports, command].join(' && ')}`;
 }
 
 function encodeSandboxPath(path: string): string {
@@ -1488,8 +1619,12 @@ function truncateCloudflareErrorBody(body: string): string {
   return body.length > 500 ? `${body.slice(0, 497)}...` : body;
 }
 
-function waitForCloudflarePtyReady(socket: PtyWebSocket): Promise<void> {
-  return new Promise((resolve, reject) => {
+function waitForCloudflarePtyReady(socket: PtyWebSocket): {
+  promise: Promise<void>;
+  dispose: () => void;
+} {
+  let dispose = () => {};
+  const promise = new Promise<void>((resolve, reject) => {
     let removeMessage = () => {};
     let removeClose = () => {};
     let removeError = () => {};
@@ -1503,6 +1638,7 @@ function waitForCloudflarePtyReady(socket: PtyWebSocket): Promise<void> {
       removeClose();
       removeError();
     };
+    dispose = cleanup;
     removeMessage = addPtyWebSocketListener(socket, 'message', (event) => {
       const payload = parseCloudflarePtyControlPayload(event);
       if (isRecord(payload)) {
@@ -1530,6 +1666,7 @@ function waitForCloudflarePtyReady(socket: PtyWebSocket): Promise<void> {
       reject(new UserError('CloudflareSandboxClient PTY WebSocket failed.'));
     });
   });
+  return { promise, dispose };
 }
 
 function cloudflarePtyReadyErrorMessage(
@@ -1551,10 +1688,8 @@ function handleCloudflarePtyMessage(
       return;
     }
     if (payload.type === 'exit') {
-      markPtyDone(
-        entry,
-        typeof payload.code === 'number' ? payload.code : null,
-      );
+      // The exit frame reports status; later frames may still carry PTY bytes.
+      entry.exitCode = typeof payload.code === 'number' ? payload.code : null;
       return;
     }
     if (payload.type === 'error') {
@@ -1562,8 +1697,8 @@ function handleCloudflarePtyMessage(
       if (typeof message === 'string') {
         appendPtyOutput(entry, message);
       }
-      if (!entry.done) {
-        markPtyDone(entry, 1);
+      if (!entry.outputClosed) {
+        closePtyOutput(entry, entry.exitCode ?? 1);
       }
       return;
     }

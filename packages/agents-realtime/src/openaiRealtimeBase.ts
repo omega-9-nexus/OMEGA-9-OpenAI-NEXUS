@@ -1,5 +1,9 @@
-import { RuntimeEventEmitter, Usage } from '@openai/agents-core';
+import { RuntimeEventEmitter, UserError, Usage } from '@openai/agents-core';
 import { normalizeHostedMcpRequireApproval } from '@openai/agents-core/utils';
+import {
+  logModelActionError,
+  logToolActionError,
+} from '@openai/agents-core/utils/internal';
 import type { MessageEvent as WebSocketMessageEvent } from 'ws';
 
 import {
@@ -143,6 +147,14 @@ function normalizeRealtimeMessageContent(
   });
 }
 
+function cloneRealtimeEvent<T>(event: T): T {
+  if (typeof globalThis.structuredClone === 'function') {
+    return globalThis.structuredClone(event);
+  }
+
+  return JSON.parse(JSON.stringify(event)) as T;
+}
+
 export abstract class OpenAIRealtimeBase
   extends EventEmitterDelegate<OpenAIRealtimeEventTypes>
   implements RealtimeTransportLayer
@@ -177,10 +189,7 @@ export abstract class OpenAIRealtimeBase
   }
 
   abstract get status():
-    | 'connected'
-    | 'disconnected'
-    | 'connecting'
-    | 'disconnecting';
+    'connected' | 'disconnected' | 'connecting' | 'disconnecting';
 
   abstract connect(
     options: RealtimeTransportLayerConnectOptions,
@@ -219,12 +228,13 @@ export abstract class OpenAIRealtimeBase
   }
 
   protected _onMessage(event: MessageEvent | WebSocketMessageEvent): void {
-    const { data: parsed, isGeneric } = parseRealtimeEvent(event);
-    if (parsed === null) {
+    const result = parseRealtimeEvent(event);
+    if (result.data === null) {
       return;
     }
+    const { data: parsed, raw, isGeneric } = result;
 
-    this.emit('*', parsed);
+    this.emit('*', cloneRealtimeEvent(raw));
     if (isGeneric) {
       return;
     }
@@ -252,7 +262,11 @@ export abstract class OpenAIRealtimeBase
     if (parsed.type === 'response.done') {
       const response = responseDoneEventSchema.safeParse(parsed);
       if (!response.success) {
-        logger.error('Error parsing response done event', response.error);
+        logModelActionError(
+          logger,
+          'Error parsing response done event',
+          response.error,
+        );
         return;
       }
       const inputTokens = response.data.response.usage?.input_tokens ?? 0;
@@ -326,6 +340,13 @@ export abstract class OpenAIRealtimeBase
           itemId: parsed.item_id,
           responseId: parsed.response_id,
         });
+      } else if (parsed.type === 'response.output_text.delta') {
+        this.emit('output_text_delta', {
+          type: 'output_text_delta',
+          delta: parsed.delta,
+          itemId: parsed.item_id,
+          responseId: parsed.response_id,
+        });
       }
       // no support for partial transcripts yet.
       return;
@@ -349,7 +370,12 @@ export abstract class OpenAIRealtimeBase
             tools,
           });
         } catch (err) {
-          logger.error('Error emitting mcp_tools_listed', err, parsed.item);
+          logToolActionError(
+            logger,
+            'Error emitting mcp_tools_listed',
+            err,
+            parsed.item,
+          );
         }
         // We do not add this item to history; it's a transport-level side-channel.
         return;
@@ -369,7 +395,11 @@ export abstract class OpenAIRealtimeBase
             parsed.item.role,
             parsed.item.content,
           ),
-          status: parsed.item.status,
+          status:
+            parsed.item.status ??
+            (parsed.type === 'conversation.item.added'
+              ? 'in_progress'
+              : 'completed'),
         });
         this.emit('item_update', item);
         return;
@@ -898,7 +928,12 @@ export abstract class OpenAIRealtimeBase
       });
       this.emit('item_update', item);
     } catch (error) {
-      logger.error('Error parsing tool call item', error, toolCall);
+      logToolActionError(
+        logger,
+        'Error parsing tool call item',
+        error,
+        toolCall,
+      );
     }
 
     if (startResponse) {
@@ -942,6 +977,35 @@ export abstract class OpenAIRealtimeBase
       oldHistory,
       newHistory,
     );
+
+    // MCP items cannot be recreated once their conversation entry is deleted, so
+    // reject additions/updates before sending a single client event. A same-ID
+    // cross-type replacement surfaces in `updates` as the new non-MCP item, so
+    // classify by the old item's type as well. Explicit removals (item present
+    // in oldHistory but absent from newHistory) and unchanged items are
+    // unaffected and continue to work.
+    const isMcpItem = (item: RealtimeItem): boolean =>
+      item.type === 'mcp_call' ||
+      item.type === 'mcp_tool_call' ||
+      item.type === 'mcp_approval_request';
+    const oldMcpItemIds = new Set(
+      oldHistory.filter(isMcpItem).map((item) => item.itemId),
+    );
+    const rejectedMcpItem = [...additions, ...updates].find(
+      (item) => isMcpItem(item) || oldMcpItemIds.has(item.itemId),
+    );
+    if (rejectedMcpItem) {
+      const replaced = oldHistory.find(
+        (item) => item.itemId === rejectedMcpItem.itemId,
+      );
+      const detail =
+        replaced && isMcpItem(replaced)
+          ? `itemId ${rejectedMcpItem.itemId} replaces an existing '${replaced.type}' item with a '${rejectedMcpItem.type}' item`
+          : `a '${rejectedMcpItem.type}' item (itemId: ${rejectedMcpItem.itemId}) would be added or updated`;
+      throw new UserError(
+        `MCP items cannot be added or updated via updateHistory(). Found ${detail}. Leave existing MCP items unchanged, or remove them from history entirely, before calling updateHistory().`,
+      );
+    }
 
     const removalIds = new Set(removals.map((item) => item.itemId));
     // we don't have an update event for items so we will remove and re-add what's there

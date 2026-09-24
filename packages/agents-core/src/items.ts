@@ -1,9 +1,10 @@
+import { randomUUID } from '@openai/agents-core/_shims';
 import { Agent } from './agent';
 import { toSmartString } from './utils/smartString';
 import * as protocol from './types/protocol';
 import {
-  getFunctionToolQualifiedName,
-  resolveFunctionToolCallName,
+  getFunctionToolStateKeyForCall,
+  getToolCallQualifiedName,
 } from './toolIdentity';
 import type { ToolOutputCustomData } from './utils/customData';
 
@@ -15,6 +16,29 @@ export class RunItemBase {
     return {
       type: this.type,
       rawItem: this.rawItem,
+    };
+  }
+}
+
+/**
+ * An input item admitted while resuming a run.
+ */
+export class RunInputItem extends RunItemBase {
+  public readonly type = 'input_item' as const;
+
+  constructor(
+    public rawItem: protocol.ModelItem,
+    public agent: Agent<any, any>,
+    public inputId: string = randomUUID(),
+  ) {
+    super();
+  }
+
+  toJSON() {
+    return {
+      ...super.toJSON(),
+      agent: this.agent.toJSON(),
+      inputId: this.inputId,
     };
   }
 }
@@ -53,6 +77,8 @@ export class RunToolCallItem extends RunItemBase {
   constructor(
     public rawItem: protocol.ToolCallItem,
     public agent: Agent,
+    /** @internal Execution-time identity for an unqualified deferred function call. */
+    public functionToolStateKey?: string,
   ) {
     super();
   }
@@ -61,10 +87,16 @@ export class RunToolCallItem extends RunItemBase {
     return {
       ...super.toJSON(),
       agent: this.agent.toJSON(),
+      ...(this.functionToolStateKey !== undefined
+        ? { functionToolStateKey: this.functionToolStateKey }
+        : {}),
     };
   }
 
   get toolName(): string | undefined {
+    if (this.rawItem.type === 'program') {
+      return 'programmatic_tool_calling';
+    }
     return getStringProperty(this.rawItem, 'name');
   }
 
@@ -120,10 +152,12 @@ export class RunToolCallOutputItem extends RunItemBase {
       | protocol.FunctionCallResultItem
       | protocol.ComputerCallResultItem
       | protocol.ShellCallResultItem
-      | protocol.ApplyPatchCallResultItem,
+      | protocol.ApplyPatchCallResultItem
+      | protocol.ProgramCallResultItem,
     public agent: Agent<any, any>,
     public output: string | unknown,
     public customData?: ToolOutputCustomData,
+    public executionStatus?: 'executed',
   ) {
     super();
   }
@@ -134,6 +168,7 @@ export class RunToolCallOutputItem extends RunItemBase {
       agent: this.agent.toJSON(),
       output: toSmartString(this.output),
       customData: this.customData,
+      executionStatus: this.executionStatus,
     };
   }
 
@@ -150,6 +185,27 @@ export class RunReasoningItem extends RunItemBase {
 
   constructor(
     public rawItem: protocol.ReasoningItem,
+    public agent: Agent,
+  ) {
+    super();
+  }
+
+  toJSON() {
+    return {
+      ...super.toJSON(),
+      agent: this.agent.toJSON(),
+    };
+  }
+}
+
+/**
+ * A compaction marker returned by a model.
+ */
+export class RunCompactionItem extends RunItemBase {
+  public readonly type = 'compaction_item' as const;
+
+  constructor(
+    public rawItem: protocol.CompactionItem,
     public agent: Agent,
   ) {
     super();
@@ -216,9 +272,13 @@ export class RunToolApprovalItem extends RunItemBase {
      * Explicit tool name to use for approval tracking when not present on the raw item.
      */
     public toolName?: string,
+    /** @internal Canonical function-tool key used by approval and resume state. */
+    public functionToolStateKey?: string,
   ) {
     super();
-    this.toolName = toolName ?? getDefaultApprovalToolName(rawItem, agent);
+    this.toolName = toolName ?? getDefaultApprovalToolName(rawItem);
+    this.functionToolStateKey =
+      functionToolStateKey ?? getDefaultApprovalFunctionToolStateKey(rawItem);
   }
 
   /**
@@ -241,42 +301,36 @@ export class RunToolApprovalItem extends RunItemBase {
       ...super.toJSON(),
       agent: this.agent.toJSON(),
       toolName: this.toolName,
+      functionToolStateKey: this.functionToolStateKey,
     };
   }
 }
 
+function getDefaultApprovalFunctionToolStateKey(
+  rawItem: RunToolApprovalItem['rawItem'],
+): string | undefined {
+  if (rawItem.type !== 'function_call') {
+    return undefined;
+  }
+  return getFunctionToolStateKeyForCall(rawItem);
+}
+
 function getDefaultApprovalToolName(
   rawItem: RunToolApprovalItem['rawItem'],
-  agent: Agent<any, any>,
 ): string | undefined {
   if (rawItem.type !== 'function_call') {
     return (rawItem as any).name;
   }
 
-  const availableFunctionTools = new Map(
-    agent.tools.flatMap((tool) => {
-      if (tool.type !== 'function' || typeof tool.name !== 'string') {
-        return [];
-      }
-      return [[getFunctionToolQualifiedName(tool) ?? tool.name, tool] as const];
-    }),
-  );
-
-  const resolvedToolName = resolveFunctionToolCallName(
-    rawItem,
-    availableFunctionTools,
-  );
-
   if (
     typeof rawItem.name === 'string' &&
     typeof rawItem.namespace === 'string' &&
-    rawItem.namespace === rawItem.name &&
-    !availableFunctionTools.has(`${rawItem.namespace}.${rawItem.name}`)
+    rawItem.namespace === rawItem.name
   ) {
     return rawItem.name;
   }
 
-  return resolvedToolName ?? rawItem.name;
+  return getToolCallQualifiedName(rawItem) ?? rawItem.name;
 }
 
 function getStringProperty(item: object, key: string): string | undefined {
@@ -285,11 +339,13 @@ function getStringProperty(item: object, key: string): string | undefined {
 }
 
 export type RunItem =
+  | RunInputItem
   | RunMessageOutputItem
   | RunToolCallItem
   | RunToolSearchCallItem
   | RunToolSearchOutputItem
   | RunReasoningItem
+  | RunCompactionItem
   | RunHandoffCallItem
   | RunToolCallOutputItem
   | RunHandoffOutputItem

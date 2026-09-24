@@ -8,8 +8,8 @@ import {
 import type { Model, ModelSettings, Prompt } from './model';
 import {
   getDefaultModelSettings,
-  gpt5ReasoningSettingsRequired,
-  isGpt5Default,
+  isGpt5OrNewerReasoningModel,
+  isGpt5OrNewerDefault,
 } from './defaultModel';
 import { RunContext } from './runContext';
 import {
@@ -27,6 +27,7 @@ import type {
   AgentInputItem,
   ResolvedAgentOutput,
   JsonSchemaDefinition,
+  JsonObjectSchema,
   HandoffsOutput,
   Expand,
 } from './types';
@@ -34,6 +35,8 @@ import type { RunResult, StreamedRunResult } from './result';
 import { getHandoff, type Handoff } from './handoff';
 import { StreamRunOptions, RunConfig, Runner } from './run';
 import { RunState } from './runState';
+import { getPublicAgent } from './agentToolConfiguration';
+import { selectModel } from './runner/modelSettings';
 import { toFunctionToolName } from './utils/tools';
 import { getOutputText } from './utils/messages';
 import { isZodObject } from './utils/typeGuards';
@@ -51,18 +54,40 @@ import {
   type StructuredToolInputBuilder,
 } from './agentToolInput';
 import {
+  getToolCallParentSpanFromDetails,
   getAgentToolParentRunConfigFromDetails,
   getInheritedAgentToolRunConfig,
   mergeAgentToolRunConfig,
 } from './agentToolRunConfig';
-import type { ZodObjectLike } from './utils/zodCompat';
+import type { StandardSchemaWithJSON } from './utils/standardSchema';
+import {
+  assertStandardSchemaObjectRoot,
+  hasStandardSchemaMarker,
+  isStandardSchemaWithJSON,
+  standardSchemaToJsonSchema,
+  validateStandardSchema,
+  unsupportedStandardSchemaError,
+} from './utils/standardSchema';
+import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
 import { saveAgentToolRunResult } from './agentToolRunResults';
 import { registerAgentToolSourceAgent } from './agentToolSourceRegistry';
 import type { AgentToolInvocation } from './agentToolInvocation';
+import {
+  getToolUsageRecorder,
+  setRunnerParentUsageRecorder,
+} from './runner/usageTracking';
+import { setRunnerInvocationSpanParent } from './runner/invocationContext';
+import {
+  createAgentToolStreamBuffer,
+  drainAgentToolStream,
+  setAgentToolStreamBuffer,
+} from './runner/agentToolStream';
+import type { Span } from './tracing';
+import { hasDefinitelyDifferentOutputTypes } from './agentOutputTypeWarning';
+import type { ZodObjectLike } from './utils/zodCompat';
 
 type CompletedRunResult<TContext, TAgent extends Agent<TContext, any>> = (
-  | RunResult<TContext, TAgent>
-  | StreamedRunResult<TContext, TAgent>
+  RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
 ) & {
   finalOutput: ResolvedAgentOutput<TAgent['outputType']>;
 };
@@ -100,7 +125,7 @@ type AgentToolEventHandler<TAgent extends Agent<any, any>> = (
 ) => void | Promise<void>;
 type AgentToolInputBuilder<TParameters extends AgentToolInputParameters> =
   StructuredToolInputBuilder<ToolExecuteArgument<TParameters>>;
-type AgentToolOptions<
+export type AgentToolOptions<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
@@ -114,8 +139,9 @@ type AgentToolOptions<
    */
   toolDescription?: string;
   /**
-   * A function that extracts the output text from the agent. If not provided, the last message
-   * from the agent will be used.
+   * A function that extracts the output text from the agent. By default, runs with output
+   * guardrail results or a handled error use the final output, including an empty string.
+   * Other runs prefer text from the latest model response, falling back to the final output.
    */
   customOutputExtractor?: (
     output: CompletedAgentToolInvocationRunResult<TContext, TAgent>,
@@ -140,6 +166,8 @@ type AgentToolOptions<
   includeInputSchema?: boolean;
   /**
    * Run configuration for initializing the internal agent runner.
+   * When the child uses an explicit Model object, parent transport overrides
+   * in providerData are not inherited. Supply child transport overrides here.
    */
   runConfig?: Partial<RunConfig>;
   /**
@@ -163,22 +191,31 @@ type AgentToolOptions<
    * Optional hook to receive streamed events from the nested agent run.
    */
   onStream?: (event: AgentToolStreamEvent<TAgent>) => void | Promise<void>;
+  /**
+   * Maximum events waiting for onStream or on(...) handlers, excluding the event
+   * currently being handled. Defaults to 1024; null permits an unlimited backlog.
+   * Must be a positive safe integer when set. Overflow aborts the nested run and
+   * fails the tool through its normal error handling. Already started handler
+   * promises cannot be cancelled. This bounds event count, not event sizes or
+   * total memory, and has no effect without streaming handlers.
+   */
+  onStreamMaxPendingEvents?: number | null;
 };
-type AgentToolOptionsWithDefault<
+export type AgentToolOptionsWithDefault<
   TContext,
   TAgent extends Agent<TContext, any>,
 > = Omit<
   AgentToolOptions<TContext, TAgent, typeof AgentAsToolInputSchema>,
   'parameters'
 > & { parameters?: undefined };
-type AgentToolOptionsWithParameters<
+export type AgentToolOptionsWithParameters<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
 > = AgentToolOptions<TContext, TAgent, TParameters> & {
   parameters: TParameters;
 };
-type AgentTool<
+export type AgentTool<
   TContext,
   TAgent extends Agent<TContext, any>,
   TParameters extends AgentToolInputParameters,
@@ -237,6 +274,7 @@ export type ToolsToFinalOutputResult =
 export type AgentOutputType<HandoffOutputType = UnknownContext> =
   | TextOutput
   | ZodObjectLike
+  | StandardSchemaWithJSON<any, any>
   | JsonSchemaDefinition
   | HandoffsOutput<HandoffOutputType>;
 
@@ -325,7 +363,7 @@ export interface AgentConfiguration<
    * The model implementation to use when invoking the LLM.
    *
    * By default, if not set, the agent will use the default model returned by
-   * getDefaultModel (currently "gpt-5.4-mini").
+   * getDefaultModel (currently "gpt-5.6-luna").
    */
   model: string | Model;
 
@@ -451,8 +489,7 @@ type ExtractHandoffOutput<T> = T extends Handoff<any, infer O> ? O : never;
 export type HandoffsOutputUnion<
   Handoffs extends readonly (Agent<any, any> | Handoff<any, any>)[],
 > =
-  | ExtractAgentOutput<Handoffs[number]>
-  | ExtractHandoffOutput<Handoffs[number]>;
+  ExtractAgentOutput<Handoffs[number]> | ExtractHandoffOutput<Handoffs[number]>;
 
 /**
  * Helper type for config with handoffs
@@ -557,26 +594,42 @@ export class Agent<
     this.inputGuardrails = config.inputGuardrails ?? [];
     this.outputGuardrails = config.outputGuardrails ?? [];
     if (config.outputType) {
+      if (
+        !isZodObject(config.outputType) &&
+        hasStandardSchemaMarker(config.outputType) &&
+        !isStandardSchemaWithJSON(config.outputType)
+      ) {
+        throw unsupportedStandardSchemaError();
+      }
+      if (
+        !isZodObject(config.outputType) &&
+        isStandardSchemaWithJSON(config.outputType)
+      ) {
+        const inputSchema = standardSchemaToJsonSchema(
+          config.outputType,
+          'input',
+        );
+        assertStandardSchemaObjectRoot(inputSchema, 'Agent output');
+        prepareOpenAIStrictToolSchema(inputSchema as JsonObjectSchema<any>);
+      }
       this.outputType = config.outputType;
     }
     this.toolUseBehavior = config.toolUseBehavior ?? 'run_llm_again';
     this.resetToolChoice = config.resetToolChoice ?? true;
 
     if (
-      // The user sets a non-default model
+      // The user sets a non-default model.
       config.model !== undefined &&
       config.model !== Agent.DEFAULT_MODEL_PLACEHOLDER &&
-      // The default model is gpt-5
-      isGpt5Default() &&
-      // However, the specified model is not a gpt-5 model
+      // The default model uses GPT-5-and-newer settings.
+      isGpt5OrNewerDefault() &&
+      // The specified model is outside that settings family.
       (typeof config.model !== 'string' ||
-        !gpt5ReasoningSettingsRequired(config.model)) &&
-      // The model settings are not customized for the specified model
+        !isGpt5OrNewerReasoningModel(config.model)) &&
+      // The model settings are not customized for the specified model.
       config.modelSettings === undefined
     ) {
-      // In this scenario, we should use a generic model settings
-      // because non-gpt-5 models are not compatible with the default gpt-5 model settings.
-      // This is a best-effort attempt to make the agent work with non-gpt-5 models.
+      // Avoid applying reasoning-family defaults to an unrelated model.
       this.modelSettings = {};
     }
 
@@ -586,18 +639,30 @@ export class Agent<
       config.handoffOutputTypeWarningEnabled
     ) {
       if (this.handoffs && this.outputType) {
-        const outputTypes = new Set<string>([JSON.stringify(this.outputType)]);
+        const outputTypes: unknown[] = [this.outputType];
         for (const h of this.handoffs) {
           if ('outputType' in h && h.outputType) {
-            outputTypes.add(JSON.stringify(h.outputType));
+            outputTypes.push(h.outputType);
           } else if ('agent' in h && h.agent.outputType) {
-            outputTypes.add(JSON.stringify(h.agent.outputType));
+            outputTypes.push(h.agent.outputType);
           }
         }
-        if (outputTypes.size > 1) {
-          logger.warn(
-            `[Agent] Warning: Handoff agents have different output types: ${Array.from(outputTypes).join(', ')}. You can make it type-safe by using Agent.create({ ... }) method instead.`,
+
+        if (logger.dontLogModelData) {
+          if (hasDefinitelyDifferentOutputTypes(outputTypes)) {
+            logger.warn(
+              '[Agent] Warning: Handoff agents have different output types. Output type details are redacted. You can make it type-safe by using Agent.create({ ... }) method instead.',
+            );
+          }
+        } else {
+          const serializedOutputTypes = outputTypes.map((type) =>
+            JSON.stringify(type),
           );
+          if (new Set<string>(serializedOutputTypes).size > 1) {
+            logger.warn(
+              `[Agent] Warning: Handoff agents have different output types: ${serializedOutputTypes.join(', ')}. You can make it type-safe by using Agent.create({ ... }) method instead.`,
+            );
+          }
         }
       }
     }
@@ -616,8 +681,10 @@ export class Agent<
       return 'text';
     } else if (isZodObject(this.outputType)) {
       return 'ZodOutput';
+    } else if (isStandardSchemaWithJSON(this.outputType)) {
+      return 'StandardSchemaOutput';
     } else if (typeof this.outputType === 'object') {
-      return this.outputType.name;
+      return (this.outputType as JsonSchemaDefinition).name;
     }
 
     throw new Error(`Unknown output type: ${this.outputType}`);
@@ -629,6 +696,30 @@ export class Agent<
    * ```
    * const newAgent = agent.clone({ instructions: 'New instructions' })
    * ```
+   *
+   * This method never copies a list property such as `tools`, `handoffs`, `mcpServers`,
+   * `inputGuardrails`, or `outputGuardrails`. It merges `config` over this agent's current
+   * property values and constructs a new agent from the result, so each list is whatever that
+   * merged configuration holds. Two consequences follow:
+   *
+   * - A property `config` leaves out arrives as the original agent's own array, which both agents
+   *   then share, entries included.
+   * - A property `config` includes is taken exactly as given, so it shares an array or an entry
+   *   with the original agent only where you reused one. Including the property with the value
+   *   `undefined` still counts as including it, and the new agent starts that list empty instead
+   *   of inheriting it.
+   *
+   * Because two agents can hold one array, mutating it through either one also changes the other.
+   * After `const clonedAgent = agent.clone({ name: 'Clone' })`, calling
+   * `clonedAgent.tools.push(extraTool)` adds that tool to `agent` as well. To give the clone a
+   * list that no other agent holds, pass a new array:
+   *
+   * ```
+   * const newAgent = agent.clone({ tools: [...agent.tools, extraTool] })
+   * ```
+   *
+   * The entries copied into that new array, such as tool and handoff objects, remain the same
+   * objects the original agent holds.
    *
    * @param config - A partial configuration to change.
    * @returns A new agent with the given changes.
@@ -695,7 +786,17 @@ export class Agent<
       resumeState,
       isEnabled,
       onStream,
+      onStreamMaxPendingEvents = 1024,
     } = options;
+    if (
+      onStreamMaxPendingEvents !== null &&
+      (!Number.isSafeInteger(onStreamMaxPendingEvents) ||
+        onStreamMaxPendingEvents <= 0)
+    ) {
+      throw new UserError(
+        'onStreamMaxPendingEvents must be a positive safe integer or null.',
+      );
+    }
     // Event handlers are scoped to this agent tool instance and are not shared; we only support registration (no removal) to keep the API surface small.
     const eventHandlers = new Map<
       AgentToolEventName,
@@ -739,8 +840,7 @@ export class Agent<
       parameters: toolParameters,
       strict: true,
       needsApproval: needsApproval as
-        | boolean
-        | ToolApprovalFunction<ToolInputParametersStrict>,
+        boolean | ToolApprovalFunction<ToolInputParametersStrict>,
       isEnabled,
       execute: async (
         params: ToolExecuteArgument<ToolInputParametersStrict>,
@@ -788,12 +888,18 @@ export class Agent<
         const inheritedRunConfig = getInheritedAgentToolRunConfig(
           getAgentToolParentRunConfigFromDetails(details),
           runConfig,
+          selectModel(this.model, runConfig?.model),
         );
         const nestedRunConfig = mergeAgentToolRunConfig(
           inheritedRunConfig,
           runConfig,
         );
         const runner = new Runner(nestedRunConfig);
+        setRunnerParentUsageRecorder(runner, getToolUsageRecorder(details));
+        setRunnerInvocationSpanParent(
+          runner,
+          getToolCallParentSpanFromDetails(details),
+        );
         const resumeContextStrategy = resumeState?.contextStrategy ?? 'merge';
         const resumeContext =
           resumeContextStrategy === 'preferSerialized' ? undefined : runContext;
@@ -811,7 +917,7 @@ export class Agent<
               context &&
               resumeContext !== context
             ) {
-              resumeContext._mergeApprovals(context.toJSON().approvals);
+              resumeContext._mergeApprovalState(context);
             }
             runInput = await RunState.fromStringWithContext<TContext, TAgent>(
               this,
@@ -830,9 +936,25 @@ export class Agent<
           typeof onStream === 'function' || eventHandlers.size > 0;
         const configuredSignal = runOptions?.signal;
         const toolCallSignal = details?.signal;
+        const streamController = shouldStream
+          ? new AbortController()
+          : undefined;
+        if (streamController && onStreamMaxPendingEvents !== null) {
+          setAgentToolStreamBuffer(
+            runner,
+            createAgentToolStreamBuffer(
+              onStreamMaxPendingEvents,
+              streamController,
+            ),
+          );
+        }
         const { signal: combinedSignal, cleanup: cleanupSignalListeners } =
-          configuredSignal && toolCallSignal
-            ? combineAbortSignals(configuredSignal, toolCallSignal)
+          streamController || (configuredSignal && toolCallSignal)
+            ? combineAbortSignals(
+                configuredSignal,
+                toolCallSignal,
+                streamController?.signal,
+              )
             : {
                 signal: toolCallSignal ?? configuredSignal,
                 cleanup: () => {},
@@ -863,13 +985,23 @@ export class Agent<
               Agent<TContext, AgentOutputType>
             >;
             // Drain the stream to deliver every event to registered handlers; ensure completion awaited so the nested run finishes before returning.
-            for await (const event of streamResult) {
-              await emitEvent({
-                event,
-                ...streamPayload,
-              });
+            await drainAgentToolStream(
+              streamResult,
+              (event) => emitEvent({ event, ...streamPayload }),
+              combinedSignal!,
+              streamController!,
+            );
+            if (streamResult.cancelled) {
+              const currentStep = streamResult.state._currentStep;
+              const hasCommittedOutcome =
+                (currentStep?.type === 'next_step_final_output' &&
+                  streamResult.state._currentTurnInProgress === false) ||
+                (streamResult.interruptions?.length ?? 0) > 0;
+              if (!hasCommittedOutcome) {
+                combinedSignal?.throwIfAborted();
+                throw new Error('Nested agent run was cancelled.');
+              }
             }
-            await streamResult.completed;
           }
 
           const completedResult = result as CompletedRunResult<
@@ -903,12 +1035,23 @@ export class Agent<
             outputText = await customOutputExtractor(
               completedResultWithAgentToolInvocation,
             );
+          } else if ((completedResult.interruptions?.length ?? 0) > 0) {
+            outputText = '';
           } else {
+            const outputGuardrailResult =
+              completedResult.outputGuardrailResults?.at(-1);
+            // Reuse the checked value; reading finalOutput can rerun schema transforms.
+            const finalOutput = outputGuardrailResult
+              ? outputGuardrailResult.agentOutput
+              : completedResult.finalOutput;
+            const finalOutputType = outputGuardrailResult
+              ? outputGuardrailResult.agent.outputType
+              : this.outputType;
             const finalOutputText =
-              typeof completedResult.finalOutput !== 'undefined'
-                ? this.outputType === 'text'
-                  ? String(completedResult.finalOutput)
-                  : JSON.stringify(completedResult.finalOutput)
+              typeof finalOutput !== 'undefined'
+                ? finalOutputType === 'text'
+                  ? String(finalOutput)
+                  : JSON.stringify(finalOutput)
                 : undefined;
             const rawResponses = completedResult.rawResponses;
             const rawOutputText =
@@ -920,7 +1063,8 @@ export class Agent<
                 ? undefined
                 : rawOutputText;
             const prefersFinalOutput =
-              completedResult.state?._finalOutputSource === 'error_handler';
+              completedResult.state?._finalOutputSource === 'error_handler' ||
+              outputGuardrailResult !== undefined;
             outputText = prefersFinalOutput
               ? (finalOutputText ?? normalizedRawOutputText ?? '')
               : (normalizedRawOutputText ?? finalOutputText ?? '');
@@ -991,6 +1135,7 @@ export class Agent<
    */
   async getMcpTools(
     runContext: RunContext<TContext>,
+    tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
     if (this.mcpServers.length > 0) {
       const includeServerInToolNames =
@@ -998,13 +1143,14 @@ export class Agent<
       return getAllMcpTools({
         mcpServers: this.mcpServers,
         runContext,
-        agent: this,
+        agent: getPublicAgent(this),
         convertSchemasToStrict: this.mcpConfig.convertSchemasToStrict === true,
         errorFunction: this.mcpConfig.errorFunction,
         includeServerInToolNames,
         reservedToolNames: includeServerInToolNames
           ? await this.getMcpToolReservedNames(runContext)
           : undefined,
+        tracingParent,
       });
     }
 
@@ -1031,17 +1177,18 @@ export class Agent<
   }
 
   /**
-   * ALl agent tools, including the MCPl and function tools.
+   * All agent tools, including the MCP and function tools.
    *
    * @returns all configured tools
    */
   async getAllTools(
     runContext: RunContext<TContext>,
+    tracingParent?: Span<any>,
   ): Promise<Tool<TContext>[]> {
-    const mcpTools = await this.getMcpTools(runContext);
+    const mcpTools = await this.getMcpTools(runContext, tracingParent);
     const enabledTools: Tool<TContext>[] = [];
 
-    for (const candidate of this.tools) {
+    for (const candidate of [...this.tools]) {
       if (candidate.type === 'function') {
         const maybeIsEnabled = (
           candidate as { isEnabled?: ToolEnabledFunction<TContext> | boolean }
@@ -1049,7 +1196,7 @@ export class Agent<
 
         const enabled =
           typeof maybeIsEnabled === 'function'
-            ? await maybeIsEnabled(runContext, this)
+            ? await maybeIsEnabled(runContext, getPublicAgent(this))
             : typeof maybeIsEnabled === 'boolean'
               ? maybeIsEnabled
               : true;
@@ -1096,11 +1243,33 @@ export class Agent<
       return output as ResolvedAgentOutput<TOutput>;
     }
 
-    if (typeof this.outputType === 'object') {
+    if (
+      typeof this.outputType === 'object' ||
+      typeof this.outputType === 'function'
+    ) {
       const parsed = JSON.parse(output);
 
       if (isZodObject(this.outputType)) {
         return this.outputType.parse(parsed) as ResolvedAgentOutput<TOutput>;
+      }
+
+      if (isStandardSchemaWithJSON(this.outputType)) {
+        const inputSchema = standardSchemaToJsonSchema(
+          this.outputType,
+          'input',
+        );
+        assertStandardSchemaObjectRoot(inputSchema, 'Agent output');
+        const normalized = prepareOpenAIStrictToolSchema(
+          inputSchema as JsonObjectSchema<any>,
+        ).normalizeInput(parsed);
+        return validateStandardSchema(
+          this.outputType,
+          normalized,
+        ) as ResolvedAgentOutput<TOutput>;
+      }
+
+      if (hasStandardSchemaMarker(this.outputType)) {
+        throw unsupportedStandardSchemaError();
       }
 
       return parsed as ResolvedAgentOutput<TOutput>;

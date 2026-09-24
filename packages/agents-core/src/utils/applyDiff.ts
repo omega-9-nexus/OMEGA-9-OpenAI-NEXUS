@@ -17,8 +17,23 @@ export function applyDiff(
     return parseCreateDiff(diffLines);
   }
 
-  const { chunks } = parseUpdateDiff(diffLines, input);
-  return applyChunks(input, chunks);
+  const lineEnding = updateLineEnding(input);
+  const normalizedInput =
+    lineEnding === '\r\n' ? input.replace(/\r\n/g, '\n') : input;
+  const { chunks } = parseUpdateDiff(diffLines, normalizedInput);
+  return applyChunks(normalizedInput, chunks, lineEnding);
+}
+
+function updateLineEnding(input: string): '\n' | '\r\n' {
+  let hasNewline = false;
+  for (let index = 0; index < input.length; index += 1) {
+    if (input[index] !== '\n') continue;
+    hasNewline = true;
+    if (index === 0 || input[index - 1] !== '\r') {
+      return '\n';
+    }
+  }
+  return hasNewline ? '\r\n' : '\n';
 }
 
 type Chunk = { origIndex: number; delLines: string[]; insLines: string[] };
@@ -99,16 +114,22 @@ function parseUpdateDiff(
   let cursor = 0;
 
   while (!isDone(parser, END_SECTION_MARKERS)) {
-    const anchor = readStr(parser, '@@ ');
-    const hasBareAnchor = !anchor && parser.lines[parser.index] === '@@';
-    if (hasBareAnchor) parser.index += 1;
+    const { anchors, anchorCount } = readAnchors(parser);
 
-    if (!(anchor || hasBareAnchor || cursor === 0)) {
+    if (!(anchorCount > 0 || cursor === 0)) {
       throw new Error(`Invalid Line:\n${parser.lines[parser.index]}`);
     }
 
-    if (anchor.trim()) {
-      cursor = advanceCursorToAnchor(anchor, inputLines, cursor, parser);
+    const requireAnchorMatch = anchorCount > 1;
+    for (const [index, anchor] of anchors.entries()) {
+      cursor = advanceCursorToAnchor(
+        anchor,
+        inputLines,
+        cursor,
+        parser,
+        requireAnchorMatch,
+        index > 0,
+      );
     }
 
     const { nextContext, sectionChunks, endIndex, eof } = readSection(
@@ -142,15 +163,47 @@ function parseUpdateDiff(
   return { chunks, fuzz: parser.fuzz };
 }
 
+function readAnchors(parser: ParserState): {
+  anchors: string[];
+  anchorCount: number;
+} {
+  const anchors: string[] = [];
+  let anchorCount = 0;
+
+  while (true) {
+    const startIndex = parser.index;
+    const anchor = readStr(parser, '@@ ');
+    let consumed = parser.index !== startIndex;
+
+    if (!consumed && parser.lines[parser.index] === '@@') {
+      parser.index += 1;
+      consumed = true;
+    }
+
+    if (!consumed) break;
+    anchorCount += 1;
+    if (anchor.trim()) anchors.push(anchor);
+  }
+
+  return { anchors, anchorCount };
+}
+
 function advanceCursorToAnchor(
   anchor: string,
   inputLines: string[],
   cursor: number,
   parser: ParserState,
+  requireMatch = false,
+  forceForwardSearch = false,
 ): number {
   let found = false;
+  const hasExactMatchBeforeCursor =
+    !forceForwardSearch &&
+    inputLines.slice(0, cursor).some((line) => line === anchor);
 
-  if (!inputLines.slice(0, cursor).some((s) => s === anchor)) {
+  if (hasExactMatchBeforeCursor) {
+    found = true;
+  } else {
     for (let i = cursor; i < inputLines.length; i += 1) {
       if (inputLines[i] === anchor) {
         cursor = i + 1;
@@ -160,18 +213,27 @@ function advanceCursorToAnchor(
     }
   }
 
-  if (
-    !found &&
-    !inputLines.slice(0, cursor).some((s) => s.trim() === anchor.trim())
-  ) {
-    for (let i = cursor; i < inputLines.length; i += 1) {
-      if (inputLines[i].trim() === anchor.trim()) {
-        cursor = i + 1;
-        parser.fuzz += 1;
-        found = true;
-        break;
+  if (!found) {
+    const hasTrimmedMatchBeforeCursor =
+      !forceForwardSearch &&
+      inputLines.slice(0, cursor).some((line) => line.trim() === anchor.trim());
+
+    if (hasTrimmedMatchBeforeCursor) {
+      found = true;
+    } else {
+      for (let i = cursor; i < inputLines.length; i += 1) {
+        if (inputLines[i].trim() === anchor.trim()) {
+          cursor = i + 1;
+          parser.fuzz += 1;
+          found = true;
+          break;
+        }
       }
     }
+  }
+
+  if (requireMatch && !found) {
+    throw new Error(`Invalid Anchor ${cursor}:\n${anchor}`);
   }
 
   return cursor;
@@ -278,10 +340,18 @@ function findContext(
   eof: boolean,
 ): { newIndex: number; fuzz: number } {
   if (eof) {
-    const endStart = Math.max(0, lines.length - context.length);
-    const endMatch = findContextCore(lines, context, endStart);
+    const searchLines =
+      lines.length > 1 && lines[lines.length - 1] === ''
+        ? lines.slice(0, -1)
+        : lines;
+    const endStart = Math.max(0, searchLines.length - context.length);
+    const endMatch = findContextCore(searchLines, context, endStart);
     if (endMatch.newIndex !== -1) return endMatch;
-    const fallback = findContextCore(lines, context, start);
+    const fallback = findContextCore(
+      searchLines,
+      context,
+      Math.min(start, searchLines.length),
+    );
     return { newIndex: fallback.newIndex, fuzz: fallback.fuzz + 10000 };
   }
   return findContextCore(lines, context, start);
@@ -325,7 +395,11 @@ function equalsSlice(
   return true;
 }
 
-function applyChunks(input: string, chunks: Chunk[]): string {
+function applyChunks(
+  input: string,
+  chunks: Chunk[],
+  lineEnding: '\n' | '\r\n',
+): string {
   const origLines = input.split('\n');
   const destLines: string[] = [];
   let origIndex = 0;
@@ -353,6 +427,6 @@ function applyChunks(input: string, chunks: Chunk[]): string {
   }
 
   destLines.push(...origLines.slice(origIndex));
-  const result = destLines.join('\n');
+  const result = destLines.join(lineEnding);
   return result;
 }

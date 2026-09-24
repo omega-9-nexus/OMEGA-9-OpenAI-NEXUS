@@ -11,63 +11,192 @@ import { describe, expect, it } from 'vitest';
 import {
   skills,
   type Entry,
-  type MaterializeEntryArgs,
-  type SandboxSession,
-  type SandboxSessionState,
   Manifest,
   SandboxSkillsConfigError,
+  SandboxWorkspaceReadNotFoundError,
 } from '../src/sandbox';
 import { localDirLazySkillSource } from '../src/sandbox/local';
-
-class FakeSkillsSession implements SandboxSession {
-  readonly state: SandboxSessionState;
-  readonly existingPaths = new Set<string>();
-  readonly materializeCalls: MaterializeEntryArgs[] = [];
-  readonly files = new Map<string, string | Uint8Array>();
-
-  constructor(manifest: Manifest = new Manifest()) {
-    this.state = {
-      manifest,
-    };
-  }
-
-  async pathExists(path: string): Promise<boolean> {
-    return this.existingPaths.has(path);
-  }
-
-  async materializeEntry(args: MaterializeEntryArgs): Promise<void> {
-    this.materializeCalls.push(args);
-    this.existingPaths.add(`${args.path}/SKILL.md`);
-  }
-
-  async listDir(args: { path: string }) {
-    const childNames = new Set<string>();
-    for (const path of this.files.keys()) {
-      if (!path.startsWith(`${args.path}/`)) {
-        continue;
-      }
-      const childName = path.slice(args.path.length + 1).split('/')[0];
-      if (childName) {
-        childNames.add(childName);
-      }
-    }
-    return [...childNames].sort().map((name) => ({
-      name,
-      path: `${args.path}/${name}`,
-      type: 'dir' as const,
-    }));
-  }
-
-  async readFile(args: { path: string }): Promise<string | Uint8Array> {
-    const content = this.files.get(args.path);
-    if (typeof content === 'undefined') {
-      throw new Error(`file not found: ${args.path}`);
-    }
-    return content;
-  }
-}
+import { scriptedSandboxSession } from '../src/testing';
 
 describe('Skills', () => {
+  describe.each(['lazy', 'runtime'] as const)(
+    '%s frontmatter discovery',
+    (mode) => {
+      it.each([
+        {
+          label: 'wrapped plain description',
+          frontmatter: 'description: Review issues\n  and suggest next steps.',
+          description: 'Review issues and suggest next steps.',
+        },
+        {
+          label: 'folded description',
+          frontmatter:
+            'description: >\n  Review issues.\n  Suggest next steps.',
+          description: 'Review issues. Suggest next steps.',
+        },
+        {
+          label: 'literal description',
+          frontmatter:
+            'description: |\n  Review issues.\n  Suggest next steps.',
+          description: 'Review issues.\nSuggest next steps.',
+        },
+        {
+          label: 'plain paragraphs and comments',
+          frontmatter:
+            'description: First paragraph.\n  # ignored\n\n  Second paragraph.\n  Continued.',
+          description: 'First paragraph.\nSecond paragraph. Continued.',
+        },
+        {
+          label: 'folded paragraphs and more-indented lines',
+          frontmatter:
+            'description: >\n  First paragraph.\n\n  Second paragraph.\n\n    code one\n    code two\n\n  Last paragraph.',
+          description:
+            'First paragraph.\nSecond paragraph.\n\n  code one\n  code two\n\nLast paragraph.',
+        },
+        {
+          label: 'literal indentation, hashes, quotes and escapes',
+          frontmatter:
+            'description: |\n  "quoted"\n    indented\n\n  # content\n  \\n is literal',
+          description: '"quoted"\n  indented\n\n# content\n\\n is literal',
+        },
+        {
+          label: 'folded document marker',
+          frontmatter: 'description: >\n  First\n  ---\n  last',
+          description: 'First --- last',
+        },
+        {
+          label: 'literal document marker and key-shaped content',
+          frontmatter:
+            'description: |\n  First\n  ---\n  name: content\n  description: content',
+          description: 'First\n---\nname: content\ndescription: content',
+        },
+        {
+          label: 'folded header indicators and comment',
+          frontmatter: 'description: >2- # comment +9\n    first\n  last\n\n',
+          description: 'first\nlast',
+        },
+        {
+          label: 'literal header indicators and comment',
+          frontmatter: 'description: |+2 # comment\n  first\n    last\n\n',
+          description: 'first\n  last',
+        },
+        {
+          label: 'header comments without indentation indicators',
+          frontmatter:
+            'description: > # comment 9+\n  first\n  last\n # trailing metadata comment',
+          description: 'first last',
+        },
+        {
+          label: 'empty block before a dedented comment',
+          frontmatter:
+            'description: >2\n # metadata comment\n  # another comment',
+          description: '',
+        },
+        {
+          label: 'single-line quoted whitespace',
+          frontmatter: 'description: "  Keep spaces  "\n\n  # ignored',
+          description: '  Keep spaces  ',
+        },
+        {
+          label: 'single-line inline hash',
+          frontmatter: "description: 'Review' # keep hash text",
+          description: "'Review' # keep hash text",
+        },
+        {
+          label: 'opaque tag text',
+          frontmatter: 'description: !custom text',
+          description: '!custom text',
+        },
+        {
+          label: 'unresolved alias',
+          frontmatter:
+            'metadata: &details\n  description: nested\ndescription: *details',
+          description: '*details',
+        },
+        {
+          label: 'opaque collection text',
+          frontmatter: 'description: [review, triage]',
+          description: '[review, triage]',
+        },
+        {
+          label: 'unsupported multiline quoted semantics',
+          frontmatter: 'description: "first\n  last"',
+          description: '"first',
+        },
+      ])(
+        'renders $label in the skill index',
+        async ({ frontmatter, description }) => {
+          // Put the name after the scalar to verify that parsing resumes at the next field.
+          const markdown = `---\n${frontmatter}\nname: issue-review\n---\n# Body\nname: body-only\n`;
+          await expectDiscoveredSkillIndex(
+            mode,
+            markdown,
+            'issue-review',
+            description,
+          );
+        },
+      );
+
+      it.each([
+        {
+          label: 'nested mapping after root metadata',
+          frontmatter:
+            'name: issue-review\ndescription: Review issues.\nmetadata:\n  name: nested\n  description: nested',
+          name: 'issue-review',
+          description: 'Review issues.',
+        },
+        {
+          label: 'nested sequence before root metadata',
+          frontmatter:
+            'metadata:\n  - name: nested\n    description: nested\nname: issue-review\ndescription: Review issues.',
+          name: 'issue-review',
+          description: 'Review issues.',
+        },
+        {
+          label: 'only nested metadata',
+          frontmatter: 'metadata:\n  name: nested\n  description: nested',
+          name: 'review',
+          description: 'No description provided.',
+        },
+        {
+          label: 'consistently indented root fields',
+          frontmatter:
+            '  name: issue-review\n  description: >2\n    Review issues.\n    Keep café and 🐍.',
+          name: 'issue-review',
+          description: 'Review issues. Keep café and 🐍.',
+        },
+      ])(
+        'keeps $label at the correct level',
+        async ({ frontmatter, name, description }) => {
+          const markdown = `---\n${frontmatter}\n---\n# Body\n`;
+          await expectDiscoveredSkillIndex(mode, markdown, name, description);
+        },
+      );
+
+      it.each([
+        '# No frontmatter\n',
+        '---\nname: unfinished\n',
+        '\n---\nname: not-frontmatter\n---\n',
+      ])('keeps fallback metadata for %j', async (markdown) => {
+        await expectDiscoveredSkillIndex(
+          mode,
+          markdown,
+          'review',
+          'No description provided.',
+        );
+      });
+
+      it('reads CRLF frontmatter', async () => {
+        await expectDiscoveredSkillIndex(
+          mode,
+          '---\r\nname: issue-review\r\ndescription: >\r\n  First\r\n  last\r\n---\r\n',
+          'issue-review',
+          'First last',
+        );
+      });
+    },
+  );
+
   it('requires exactly one source', () => {
     expect(() => skills({})).toThrow(SandboxSkillsConfigError);
     expect(() => skills({})).toThrow(
@@ -283,7 +412,11 @@ describe('Skills', () => {
         ],
       },
     });
-    const session = new FakeSkillsSession();
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: false },
+      { method: 'materializeEntry', result: undefined },
+      { method: 'pathExists', result: true },
+    ]);
     capability.bind(session);
 
     const tools = capability.tools();
@@ -309,16 +442,20 @@ describe('Skills', () => {
       skill_name: 'dynamic-skill',
       path: '.agents/dynamic-skill',
     });
-    expect(session.materializeCalls).toEqual([
-      {
-        path: '.agents/dynamic-skill',
-        entry: {
-          type: 'local_dir',
-          src: 'skills/dynamic-skill',
+    expect(session.calls[1]).toMatchObject({
+      method: 'materializeEntry',
+      args: [
+        {
+          path: '.agents/dynamic-skill',
+          entry: {
+            type: 'local_dir',
+            src: 'skills/dynamic-skill',
+          },
+          runAs: undefined,
         },
-        runAs: undefined,
-      },
-    ]);
+      ],
+    });
+    session.assertComplete();
   });
 
   it('discovers lazy local directory skill metadata from SKILL.md frontmatter', async () => {
@@ -351,7 +488,11 @@ describe('Skills', () => {
         '- spreadsheet-review: Review spreadsheets quickly (file: .agents/sheet-tools)',
       );
 
-      const session = new FakeSkillsSession(manifest);
+      const session = scriptedSandboxSession([
+        { method: 'pathExists', result: false },
+        { method: 'materializeEntry', result: undefined },
+      ]);
+      session.state.manifest = manifest;
       capability.bind(session);
       const [tool] = capability.tools();
 
@@ -365,16 +506,20 @@ describe('Skills', () => {
         skill_name: 'spreadsheet-review',
         path: '.agents/sheet-tools',
       });
-      expect(session.materializeCalls).toEqual([
-        {
-          path: '.agents/sheet-tools',
-          entry: {
-            type: 'local_dir',
-            src: `${skillsRoot}/sheet-tools`,
+      expect(session.calls[1]).toMatchObject({
+        method: 'materializeEntry',
+        args: [
+          {
+            path: '.agents/sheet-tools',
+            entry: {
+              type: 'local_dir',
+              src: `${skillsRoot}/sheet-tools`,
+            },
+            runAs: undefined,
           },
-          runAs: undefined,
-        },
-      ]);
+        ],
+      });
+      session.assertComplete();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -537,7 +682,10 @@ describe('Skills', () => {
           baseDir: root,
         }),
       });
-      const session = new FakeSkillsSession();
+      const session = scriptedSandboxSession([
+        { method: 'pathExists', result: false },
+        { method: 'materializeEntry', result: undefined },
+      ]);
       capability.bind(session);
       const [tool] = capability.tools();
 
@@ -551,16 +699,20 @@ describe('Skills', () => {
         skill_name: 'relative-skill',
         path: '.agents/relative-skill',
       });
-      expect(session.materializeCalls).toEqual([
-        {
-          path: '.agents/relative-skill',
-          entry: {
-            type: 'local_dir',
-            src: `${root}/skills/relative-skill`,
+      expect(session.calls[1]).toMatchObject({
+        method: 'materializeEntry',
+        args: [
+          {
+            path: '.agents/relative-skill',
+            entry: {
+              type: 'local_dir',
+              src: `${root}/skills/relative-skill`,
+            },
+            runAs: undefined,
           },
-          runAs: undefined,
-        },
-      ]);
+        ],
+      });
+      session.assertComplete();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -573,17 +725,28 @@ describe('Skills', () => {
         children: {},
       },
     });
-    const session = new FakeSkillsSession();
-    session.files.set(
-      '.agents/sheet-tools/SKILL.md',
-      [
-        '---',
-        'name: "spreadsheet-review"',
-        "description: 'Review spreadsheets quickly'",
-        '---',
-        '# Spreadsheet review',
-      ].join('\n'),
-    );
+    const session = scriptedSandboxSession([
+      {
+        method: 'listDir',
+        result: [
+          {
+            name: 'sheet-tools',
+            path: '.agents/sheet-tools',
+            type: 'dir',
+          },
+        ],
+      },
+      {
+        method: 'readFile',
+        result: [
+          '---',
+          'name: "spreadsheet-review"',
+          "description: 'Review spreadsheets quickly'",
+          '---',
+          '# Spreadsheet review',
+        ].join('\n'),
+      },
+    ]);
     capability.bind(session);
 
     const instructions = await capability.instructions(new Manifest());
@@ -591,6 +754,89 @@ describe('Skills', () => {
     expect(instructions).toContain(
       '- spreadsheet-review: Review spreadsheets quickly (file: .agents/sheet-tools)',
     );
+    session.assertComplete();
+  });
+
+  it('ignores missing skill directories while preserving access failures', async () => {
+    const capability = skills({ from: { type: 'dir', children: {} } });
+    const denied = Object.assign(new Error('Permission denied'), {
+      code: 'EACCES',
+    });
+    const session = scriptedSandboxSession([
+      {
+        method: 'listDir',
+        error: new SandboxWorkspaceReadNotFoundError('missing skill directory'),
+      },
+      { method: 'listDir', error: denied },
+    ]);
+    session.readFile = async () => 'unused';
+    capability.bind(session);
+
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '.agents',
+    );
+
+    await expect(capability.instructions(new Manifest())).rejects.toBe(denied);
+    session.assertComplete();
+  });
+
+  it('skips missing skill files without suppressing unreadable files', async () => {
+    const capability = skills({ from: { type: 'dir', children: {} } });
+    const denied = Object.assign(new Error('Permission denied'), {
+      code: 'EACCES',
+    });
+    const directory = {
+      name: 'blocked',
+      path: '.agents/blocked',
+      type: 'dir' as const,
+    };
+    const session = scriptedSandboxSession([
+      { method: 'listDir', result: [directory] },
+      {
+        method: 'readFile',
+        error: new SandboxWorkspaceReadNotFoundError('missing skill file'),
+      },
+      { method: 'listDir', result: [directory] },
+      { method: 'readFile', error: denied },
+    ]);
+    capability.bind(session);
+
+    await expect(capability.instructions(new Manifest())).resolves.toContain(
+      '.agents',
+    );
+
+    await expect(capability.instructions(new Manifest())).rejects.toBe(denied);
+    session.assertComplete();
+  });
+
+  it('does not materialize lazy skills when their existence cannot be determined', async () => {
+    const capability = skills({
+      lazyFrom: {
+        source: { type: 'local_dir', src: 'skills' },
+        index: [{ name: 'dynamic-skill', description: 'dynamic' }],
+      },
+    });
+    const denied = Object.assign(new Error('Permission denied'), {
+      code: 'EACCES',
+    });
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', error: denied },
+    ]);
+    session.materializeEntry = async () => {
+      throw new Error('materializeEntry must not be called');
+    };
+    capability.bind(session);
+
+    await expect(
+      (capability.tools()[0] as any).invoke(
+        undefined,
+        JSON.stringify({ skill_name: 'dynamic-skill' }),
+      ),
+    ).resolves.toBe(
+      'An error occurred while running the tool. Please try again.',
+    );
+    expect(session.calls.map((call) => call.method)).toEqual(['pathExists']);
+    session.assertComplete();
   });
 
   it('renders lazy loading guidance for lazy skill sources', async () => {
@@ -633,7 +879,10 @@ describe('Skills', () => {
         },
       ],
     });
-    const session = new FakeSkillsSession();
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: false },
+      { method: 'materializeEntry', result: undefined },
+    ]);
     capability.bind(session);
 
     const instructions = await capability.instructions(new Manifest());
@@ -651,6 +900,7 @@ describe('Skills', () => {
       skill_name: 'dynamic-skill',
       path: '.agents/dynamic-skill',
     });
+    session.assertComplete();
   });
 
   it('materializes lazy skills from GitRepo subpaths', async () => {
@@ -670,7 +920,10 @@ describe('Skills', () => {
         ],
       },
     });
-    const session = new FakeSkillsSession();
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: false },
+      { method: 'materializeEntry', result: undefined },
+    ]);
     capability.bind(session);
 
     const tools = capability.tools();
@@ -679,17 +932,63 @@ describe('Skills', () => {
       JSON.stringify({ skill_name: 'dynamic-skill' }),
     );
 
-    expect(session.materializeCalls).toEqual([
-      {
-        path: '.agents/dynamic-skill',
-        entry: {
-          type: 'git_repo',
-          repo: 'openai/skills',
-          ref: 'main',
-          subpath: 'bundled/dynamic-skill',
+    expect(session.calls[1]).toMatchObject({
+      method: 'materializeEntry',
+      args: [
+        {
+          path: '.agents/dynamic-skill',
+          entry: {
+            type: 'git_repo',
+            repo: 'openai/skills',
+            ref: 'main',
+            subpath: 'bundled/dynamic-skill',
+          },
+          runAs: undefined,
         },
-        runAs: undefined,
-      },
-    ]);
+      ],
+    });
+    session.assertComplete();
   });
 });
+
+async function expectDiscoveredSkillIndex(
+  mode: 'lazy' | 'runtime',
+  markdown: string,
+  name: string,
+  description: string,
+): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'agents-skill-frontmatter-'));
+  try {
+    const skillDir = join(root, 'review');
+    mkdirSync(skillDir);
+    writeFileSync(join(skillDir, 'SKILL.md'), markdown);
+    const manifest = new Manifest({
+      extraPathGrants: [{ path: root, readOnly: true }],
+    });
+    const capability =
+      mode === 'lazy'
+        ? skills({ lazyFrom: localDirLazySkillSource(root) })
+        : skills({ from: { type: 'dir', children: {} } });
+    const session = scriptedSandboxSession([
+      {
+        method: 'listDir',
+        result: [{ name: 'review', path: '.agents/review', type: 'dir' }],
+      },
+      { method: 'readFile', result: markdown },
+    ]);
+    if (mode === 'runtime') {
+      capability.bind(session);
+    }
+
+    const instructions = await capability.instructions(manifest);
+
+    expect(instructions).toContain(
+      `- ${name}: ${description} (file: .agents/review)`,
+    );
+    if (mode === 'runtime') {
+      session.assertComplete();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}

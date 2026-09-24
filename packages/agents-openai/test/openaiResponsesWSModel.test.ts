@@ -10,8 +10,12 @@ import {
 import type OpenAI from 'openai';
 import type { ResponseStreamEvent as OpenAIResponseStreamEvent } from 'openai/resources/responses/responses';
 import {
+  ModelBehaviorError,
+  setTraceProcessors,
   setTracingDisabled,
+  type Span,
   type ResponseStreamEvent,
+  withTrace,
 } from '@openai/agents-core';
 import { HEADERS } from '../src/defaults';
 import { OpenAIResponsesWSModel } from '../src/openaiResponsesModel';
@@ -99,6 +103,10 @@ class TestWebSocket {
     this.emit('message', { data: JSON.stringify(payload) });
   }
 
+  queueRaw(data: unknown) {
+    this.emit('message', { data });
+  }
+
   onSend(handler: (data: string) => void) {
     this.addEventListener('send', (event) => {
       handler(String(event.data));
@@ -134,6 +142,30 @@ function createFakeClient(): OpenAI & {
   } as unknown as OpenAI & { _callApiKey: ReturnType<typeof vi.fn> };
 }
 
+function captureResponseSpans(): Span<any>[] {
+  const responseSpans: Span<any>[] = [];
+  setTracingDisabled(false);
+  setTraceProcessors([
+    {
+      async onTraceStart() {},
+      async onTraceEnd() {},
+      async onSpanStart() {},
+      async onSpanEnd(span: Span<any>) {
+        if (span.spanData.type === 'response') {
+          responseSpans.push(span);
+        }
+      },
+      async shutdown() {},
+      async forceFlush() {},
+    },
+  ]);
+  return responseSpans;
+}
+
+function getSerializedResponseSpanData(span: Span<any>): Record<string, any> {
+  return (span.toJSON() as { span_data: Record<string, any> }).span_data;
+}
+
 describe('OpenAIResponsesWSModel', () => {
   const originalWebSocket = (globalThis as any).WebSocket;
 
@@ -147,6 +179,8 @@ describe('OpenAIResponsesWSModel', () => {
   });
 
   afterEach(() => {
+    setTracingDisabled(true);
+    setTraceProcessors([]);
     if (typeof originalWebSocket === 'undefined') {
       delete (globalThis as any).WebSocket;
     } else {
@@ -624,6 +658,43 @@ describe('OpenAIResponsesWSModel', () => {
     ).toBeUndefined();
   });
 
+  it('does not suggest retrying deterministic pre-send auth failures', async () => {
+    const fakeClient = createFakeClient() as any;
+    fakeClient.authHeaders = vi.fn(() => {
+      const error = new Error('auth callback failed');
+      error.name = 'InvalidStateError';
+      throw error;
+    });
+
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+    const request = {
+      systemInstructions: undefined,
+      input: 'ping',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: undefined,
+    };
+
+    const error = await (model as any)
+      ._fetchResponse(request as any, false)
+      .catch((caughtError: unknown) => caughtError);
+
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: false,
+      replaySafety: 'safe',
+    });
+  });
+
   it('preserves NullableHeaders null unsets across websocket header merges', async () => {
     const fakeClient = createFakeClient() as any;
     fakeClient.authHeaders = vi.fn().mockResolvedValue({
@@ -682,9 +753,9 @@ describe('OpenAIResponsesWSModel', () => {
   it.each([
     ['response.incomplete', 'incomplete'],
     ['response.failed', 'failed'],
-    ['response.error', 'failed'],
+    ['error', undefined],
   ] as const)(
-    'emits response_done for terminal websocket stream event %s',
+    'rejects terminal websocket stream event %s without response_done',
     async (terminalEventType, expectedStatus) => {
       const fakeClient = createFakeClient();
 
@@ -695,19 +766,33 @@ describe('OpenAIResponsesWSModel', () => {
             response: { id: 'resp_init', status: 'in_progress' },
             sequence_number: 0,
           } as any);
-          socket.queueJSON({
-            type: terminalEventType,
-            response: {
-              id: 'resp_terminal',
-              status: expectedStatus,
-              output: [],
-              usage: {},
-              ...(terminalEventType === 'response.incomplete'
-                ? { incomplete_details: { reason: 'max_output_tokens' } }
-                : {}),
-            },
-            sequence_number: 1,
-          } as any);
+          socket.queueJSON(
+            terminalEventType === 'error'
+              ? {
+                  type: 'error',
+                  code: 'server_error',
+                  message: 'sensitive websocket error',
+                  param: null,
+                  sequence_number: 1,
+                }
+              : {
+                  type: terminalEventType,
+                  response: {
+                    id: 'resp_terminal',
+                    status: expectedStatus,
+                    output: [],
+                    usage: {},
+                    ...(terminalEventType === 'response.incomplete'
+                      ? {
+                          incomplete_details: {
+                            reason: 'max_output_tokens',
+                          },
+                        }
+                      : {}),
+                  },
+                  sequence_number: 1,
+                },
+          );
         });
       };
 
@@ -724,21 +809,26 @@ describe('OpenAIResponsesWSModel', () => {
       };
 
       const received: ResponseStreamEvent[] = [];
-      for await (const event of model.getStreamedResponse(request as any)) {
-        received.push(event);
-      }
+      const error = await (async () => {
+        try {
+          for await (const event of model.getStreamedResponse(request as any)) {
+            received.push(event);
+          }
+        } catch (caught) {
+          return caught;
+        }
+      })();
 
       expect(received.some((event) => event.type === 'response_started')).toBe(
         true,
       );
-      const responseDone = received.find(
-        (event) => event.type === 'response_done',
+      expect(error).toBeInstanceOf(ModelBehaviorError);
+      expect((error as Error).message).toContain(terminalEventType);
+      expect((error as Error).message).not.toContain(
+        'sensitive websocket error',
       );
-      expect(responseDone).toBeDefined();
-      expect((responseDone as any).response.id).toBe('resp_terminal');
-      expect((responseDone as any).response.requestId).toBeUndefined();
-      expect((responseDone as any).response.providerData?.status).toBe(
-        expectedStatus,
+      expect(received.some((event) => event.type === 'response_done')).toBe(
+        false,
       );
       expect(
         received.some(
@@ -747,6 +837,82 @@ describe('OpenAIResponsesWSModel', () => {
             (event as any).event?.type === terminalEventType,
         ),
       ).toBe(true);
+      expect(TestWebSocket.instances[0]?.sent).toHaveLength(1);
+      expect(
+        model.getRetryAdvice({
+          error,
+          request: request as any,
+          stream: true,
+          attempt: 1,
+        }),
+      ).toMatchObject({
+        suggested: false,
+        replaySafety: 'unsafe',
+        responseStarted: true,
+      });
+    },
+  );
+
+  it.each(['response.incomplete', 'error'] as const)(
+    'reuses the websocket after terminal stream event %s',
+    async (firstTerminalEventType) => {
+      const fakeClient = createFakeClient();
+      let requestCount = 0;
+
+      TestWebSocket.onCreate = (socket) => {
+        socket.onSend(() => {
+          requestCount += 1;
+          socket.queueJSON(
+            requestCount === 1 && firstTerminalEventType === 'error'
+              ? {
+                  type: 'error',
+                  code: 'server_error',
+                  message: 'retry with a new request',
+                  param: null,
+                  sequence_number: 0,
+                }
+              : {
+                  type:
+                    requestCount === 1
+                      ? 'response.incomplete'
+                      : 'response.completed',
+                  response: {
+                    id: `resp_${requestCount}`,
+                    status: requestCount === 1 ? 'incomplete' : 'completed',
+                    output: [],
+                    usage: {},
+                  },
+                  sequence_number: 0,
+                },
+          );
+        });
+      };
+
+      const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+      const request = {
+        systemInstructions: undefined,
+        input: 'ping',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: false,
+        signal: undefined,
+      };
+      const consume = async () => {
+        for await (const _event of model.getStreamedResponse(request as any)) {
+          // Consume the entire stream so the request lock can be released.
+        }
+      };
+
+      await expect(consume()).rejects.toThrow(ModelBehaviorError);
+      const result = await withTrace('test', () =>
+        model.getResponse(request as any),
+      );
+
+      expect(result.responseId).toBe('resp_2');
+      expect(TestWebSocket.instances).toHaveLength(1);
+      expect(TestWebSocket.instances[0]?.sent).toHaveLength(2);
     },
   );
 
@@ -917,11 +1083,168 @@ describe('OpenAIResponsesWSModel', () => {
   });
 
   it.each([
+    {
+      label: 'official HTTPS base URL',
+      websocketBaseURL: 'https://api.openai.com/v1',
+      expectedURL: 'wss://api.openai.com/v1/responses',
+      expectedResponseId: 'resp_ws_redacted',
+    },
+    {
+      label: 'official WSS base URL',
+      websocketBaseURL: 'wss://api.openai.com/v1',
+      expectedURL: 'wss://api.openai.com/v1/responses',
+      expectedResponseId: 'resp_ws_redacted',
+    },
+    {
+      label: 'custom WSS base URL',
+      websocketBaseURL: 'wss://provider.example.test/v1',
+      expectedURL: 'wss://provider.example.test/v1/responses',
+      expectedResponseId: undefined,
+    },
+  ])(
+    'gates redacted response IDs for an explicit $label',
+    async ({ websocketBaseURL, expectedURL, expectedResponseId }) => {
+      const responseSpans = captureResponseSpans();
+      const fakeClient = createFakeClient();
+      TestWebSocket.onCreate = (socket) => {
+        socket.onSend(() => {
+          socket.queueJSON({
+            type: 'response.completed',
+            response: {
+              id: 'resp_ws_redacted',
+              status: 'completed',
+              output: [],
+              usage: {},
+            },
+            sequence_number: 0,
+          });
+        });
+      };
+      const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws', {
+        websocketBaseURL,
+      });
+
+      const result = await withTrace('test', () =>
+        model.getResponse({
+          systemInstructions: undefined,
+          input: 'ping',
+          modelSettings: {},
+          tools: [],
+          outputType: 'text',
+          handoffs: [],
+          tracing: 'enabled_without_data',
+          signal: undefined,
+        } as any),
+      );
+
+      expect(result.responseId).toBe('resp_ws_redacted');
+      expect(TestWebSocket.instances[0]?.url).toBe(expectedURL);
+      expect(responseSpans).toHaveLength(1);
+      expect(getSerializedResponseSpanData(responseSpans[0]!).response_id).toBe(
+        expectedResponseId,
+      );
+      await model.close();
+    },
+  );
+
+  it('omits a redacted websocket response ID when the client endpoint changes during the request', async () => {
+    const responseSpans = captureResponseSpans();
+    const fakeClient = createFakeClient();
+    fakeClient.baseURL = 'https://api.openai.com/v1';
+    TestWebSocket.onCreate = (socket) => {
+      socket.onSend(() => {
+        fakeClient.baseURL = 'https://provider.example.test/v1';
+        socket.queueJSON({
+          type: 'response.completed',
+          response: {
+            id: 'resp_ws_mutated',
+            status: 'completed',
+            output: [],
+            usage: {},
+          },
+          sequence_number: 0,
+        });
+      });
+    };
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+
+    const result = await withTrace('test', () =>
+      model.getResponse({
+        systemInstructions: undefined,
+        input: 'ping',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: 'enabled_without_data',
+        signal: undefined,
+      } as any),
+    );
+
+    expect(result.responseId).toBe('resp_ws_mutated');
+    expect(TestWebSocket.instances[0]?.url).toBe(
+      'wss://api.openai.com/v1/responses',
+    );
+    expect(responseSpans).toHaveLength(1);
+    expect(
+      getSerializedResponseSpanData(responseSpans[0]!).response_id,
+    ).toBeUndefined();
+    await model.close();
+  });
+
+  it('binds redacted websocket response ID trust to the URL used for the request', async () => {
+    const responseSpans = captureResponseSpans();
+    const fakeClient = createFakeClient();
+    fakeClient.baseURL = 'https://api.openai.com/v1';
+    TestWebSocket.onCreate = (socket) => {
+      socket.onSend(() => {
+        fakeClient.baseURL = 'https://api.openai.com/v1';
+        socket.queueJSON({
+          type: 'response.completed',
+          response: {
+            id: 'tenant-customer-response-id',
+            status: 'completed',
+            output: [],
+            usage: {},
+          },
+          sequence_number: 0,
+        });
+      });
+    };
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+
+    const resultPromise = withTrace('test', () =>
+      model.getResponse({
+        systemInstructions: undefined,
+        input: 'ping',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: 'enabled_without_data',
+        signal: undefined,
+      } as any),
+    );
+    fakeClient.baseURL = 'https://provider.example.test/v1';
+    const result = await resultPromise;
+
+    expect(result.responseId).toBe('tenant-customer-response-id');
+    expect(TestWebSocket.instances[0]?.url).toBe(
+      'wss://provider.example.test/v1/responses',
+    );
+    expect(fakeClient.baseURL).toBe('https://api.openai.com/v1');
+    expect(responseSpans).toHaveLength(1);
+    expect(
+      getSerializedResponseSpanData(responseSpans[0]!).response_id,
+    ).toBeUndefined();
+    await model.close();
+  });
+
+  it.each([
     ['response.incomplete', 'incomplete'],
     ['response.failed', 'failed'],
-    ['response.error', 'failed'],
   ] as const)(
-    'returns terminal websocket responses in non-stream mode (%s)',
+    'rejects terminal websocket responses in non-stream mode (%s)',
     async (terminalEventType, expectedStatus) => {
       const fakeClient = createFakeClient();
 
@@ -957,25 +1280,158 @@ describe('OpenAIResponsesWSModel', () => {
         signal: undefined,
       };
 
-      const result = await (model as any)._fetchResponse(request as any, false);
+      const error = await withTrace('test', () =>
+        model.getResponse(request as any),
+      ).catch((caught: unknown) => caught as any);
 
-      expect(result.id).toBe('resp_done');
-      expect(result.status).toBe(expectedStatus);
+      expect(error).toBeInstanceOf(ModelBehaviorError);
+      expect(error.message).toContain(`response.${expectedStatus}`);
       expect(TestWebSocket.instances[0]?.sent).toHaveLength(1);
+      expect(
+        model.getRetryAdvice({
+          error,
+          request: request as any,
+          stream: false,
+          attempt: 1,
+        }),
+      ).toMatchObject({
+        suggested: false,
+        replaySafety: 'unsafe',
+        responseStarted: true,
+      });
     },
   );
 
-  it('surfaces first-frame websocket error payloads without feature-disabled wrapping', async () => {
+  it.each([false, true])(
+    'rejects a missing terminal response payload (stream=%s)',
+    async (stream) => {
+      const fakeClient = createFakeClient();
+
+      TestWebSocket.onCreate = (socket) => {
+        socket.onSend(() => {
+          socket.queueJSON({
+            type: 'response.completed',
+            ...(socket.sent.length > 1
+              ? { response: { id: 'resp_recovered', output: [], usage: {} } }
+              : {}),
+            sequence_number: 0,
+          });
+        });
+      };
+
+      const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+      const request = {
+        systemInstructions: undefined,
+        input: 'ping',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: false,
+        signal: undefined,
+      };
+
+      const received: ResponseStreamEvent[] = [];
+      const error = await withTrace('test', async () => {
+        if (!stream) {
+          return model.getResponse(request as any);
+        }
+        for await (const event of model.getStreamedResponse(request as any)) {
+          received.push(event);
+        }
+      }).catch((err: unknown) => err as any);
+
+      expect(error).toBeInstanceOf(ModelBehaviorError);
+      expect(error.message).toBe(
+        'OpenAI Responses terminal event "response.completed" is missing its required response payload.',
+      );
+      expect(error.unsafeToReplay).toBe(true);
+      expect(error.responseStarted).toBe(true);
+      expect(
+        model.getRetryAdvice({
+          error,
+          request: request as any,
+          stream,
+          attempt: 1,
+        }),
+      ).toMatchObject({
+        suggested: false,
+        replaySafety: 'unsafe',
+        responseStarted: true,
+      });
+      expect(
+        received.filter((event) => event.type === 'response_done'),
+      ).toEqual([]);
+      expect(received.filter((event) => event.type === 'model')).toHaveLength(
+        stream ? 1 : 0,
+      );
+      const recovered = await withTrace('test', () =>
+        model.getResponse(request as any),
+      );
+      expect(recovered.responseId).toBe('resp_recovered');
+      expect(TestWebSocket.instances).toHaveLength(1);
+      expect(TestWebSocket.instances[0]?.sent).toHaveLength(2);
+    },
+  );
+
+  it('rejects a first-frame websocket error with a redacted model error', async () => {
     const fakeClient = createFakeClient();
 
     TestWebSocket.onCreate = (socket) => {
       socket.onSend(() => {
         socket.queueJSON({
           type: 'error',
-          error: {
-            message: 'invalid request',
-          },
+          code: 'server_error',
+          message: 'sensitive invalid request',
+          param: null,
+          sequence_number: 0,
         });
+      });
+    };
+
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+    const request = {
+      systemInstructions: undefined,
+      input: 'ping',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: undefined,
+    };
+
+    const error = await withTrace('test', () =>
+      model.getResponse(request as any),
+    ).catch((err: unknown) => err as any);
+
+    expect(error).toBeInstanceOf(ModelBehaviorError);
+    expect(error.message).toBe(
+      'OpenAI Responses request ended with unsuccessful terminal state "error".',
+    );
+    expect(error.message).not.toContain('sensitive invalid request');
+    expect(error.unsafeToReplay).toBe(true);
+    expect(error.responseStarted).toBe(true);
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: false,
+      replaySafety: 'unsafe',
+      responseStarted: true,
+    });
+  });
+
+  it('marks a consumed websocket frame unsafe before payload parsing', async () => {
+    const fakeClient = createFakeClient();
+
+    TestWebSocket.onCreate = (socket) => {
+      socket.onSend(() => {
+        socket.queueRaw('{invalid json');
       });
     };
 
@@ -993,12 +1449,29 @@ describe('OpenAIResponsesWSModel', () => {
 
     const error = await (model as any)
       ._fetchResponse(request as any, false)
-      .catch((err: unknown) => err as Error);
+      .catch(
+        (err: unknown) =>
+          err as Error & {
+            unsafeToReplay?: boolean;
+            responseStarted?: boolean;
+          },
+      );
 
-    expect(error).toBeInstanceOf(Error);
-    expect(error.message).toContain('Responses websocket error:');
-    expect(error.message).toContain('invalid request');
-    expect(error.message).not.toContain('feature may not be enabled');
+    expect(error).toBeInstanceOf(SyntaxError);
+    expect(error.unsafeToReplay).toBe(true);
+    expect(error.responseStarted).toBe(true);
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: false,
+      replaySafety: 'unsafe',
+      responseStarted: true,
+    });
   });
 
   it('marks non-streaming websocket failures as unsafe to replay after any response event', async () => {
@@ -1031,12 +1504,19 @@ describe('OpenAIResponsesWSModel', () => {
 
     const error = await (model as any)
       ._fetchResponse(request as any, false)
-      .catch((err: unknown) => err as Error & { unsafeToReplay?: boolean });
+      .catch(
+        (err: unknown) =>
+          err as Error & {
+            unsafeToReplay?: boolean;
+            responseStarted?: boolean;
+          },
+      );
 
     expect(error.message).toBe(
       'Responses websocket connection closed before a terminal response event.',
     );
     expect(error.unsafeToReplay).toBe(true);
+    expect(error.responseStarted).toBe(true);
   });
 
   it('preserves local websocket setup errors before first event', async () => {
@@ -1097,6 +1577,45 @@ describe('OpenAIResponsesWSModel', () => {
     );
     expect((error.cause as Error | undefined)?.message).toBe('ctor exploded');
     expect(error.message).not.toContain('feature may not be enabled');
+  });
+
+  it('keeps generic pre-send websocket open errors safe but non-suggested', async () => {
+    TestWebSocket.onCreate = (socket) => {
+      void Promise.resolve().then(() => {
+        (socket as any).emit('error', {
+          message: 'Responses websocket connection error.',
+        });
+      });
+    };
+
+    const fakeClient = createFakeClient();
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+    const request = {
+      systemInstructions: undefined,
+      input: 'ping',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: undefined,
+    };
+
+    const error = await (model as any)
+      ._fetchResponse(request as any, false)
+      .catch((caughtError: unknown) => caughtError);
+
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: false,
+      replaySafety: 'safe',
+    });
   });
 
   it('fails fast when websocket closes before waitForOpen attaches listeners', async () => {
@@ -1246,6 +1765,9 @@ describe('OpenAIResponsesWSModel', () => {
       } as any,
       false,
     );
+    const firstErrorPromise = firstResponsePromise.catch(
+      (error: unknown) => error,
+    );
     await firstSocketCreated;
 
     // The second request snapshots timeout at request start (before queue wait),
@@ -1262,9 +1784,22 @@ describe('OpenAIResponsesWSModel', () => {
       false,
     );
 
-    await expect(firstResponsePromise).rejects.toThrow(
+    const firstError = await firstErrorPromise;
+    expect(firstError).toBeInstanceOf(Error);
+    expect((firstError as Error).message).toContain(
       'Responses websocket connection timed out before opening after 25ms.',
     );
+    expect(
+      model.getRetryAdvice({
+        error: firstError,
+        request: baseRequest as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: true,
+      replaySafety: 'safe',
+    });
     await expect(secondResponsePromise).resolves.toMatchObject({
       id: 'resp_done_2',
     });
@@ -1824,11 +2359,44 @@ describe('OpenAIResponsesWSModel', () => {
     };
 
     const first = await consumeStream();
-    await expect(consumeStream()).rejects.toThrow(
-      'The request may have been accepted, so the SDK will not automatically retry this websocket request.',
-    );
+    let error:
+      | (Error & { unsafeToReplay?: boolean; responseStarted?: boolean })
+      | undefined;
+    try {
+      await consumeStream();
+    } catch (caught) {
+      error = caught as Error & {
+        unsafeToReplay?: boolean;
+        responseStarted?: boolean;
+      };
+    }
 
     expect(first).toBe('resp_done_1');
+    expect(error).toBeInstanceOf(Error);
+    expect(error?.message).toContain(
+      'The request may have been accepted, so the SDK will not automatically retry this websocket request.',
+    );
+    expect(error?.unsafeToReplay).toBe(true);
+    expect(error?.responseStarted).toBeUndefined();
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: true,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: false,
+      replaySafety: 'unsafe',
+    });
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: true,
+        attempt: 1,
+      })?.responseStarted,
+    ).toBeUndefined();
     expect(TestWebSocket.instances).toHaveLength(1);
     expect(TestWebSocket.instances[0]?.sent).toHaveLength(2);
   });
@@ -1905,6 +2473,79 @@ describe('OpenAIResponsesWSModel', () => {
     expect(TestWebSocket.instances).toHaveLength(2);
     expect(TestWebSocket.instances[0]?.sent).toHaveLength(1);
     expect(TestWebSocket.instances[1]?.sent).toHaveLength(1);
+  });
+
+  it('suggests retry after a pre-send race followed by transient reconnect failure', async () => {
+    const fakeClient = createFakeClient();
+    let socketCreateCount = 0;
+
+    TestWebSocket.onCreate = (socket) => {
+      socketCreateCount += 1;
+      if (socketCreateCount === 2) {
+        socket.readyState = -1;
+        return;
+      }
+      socket.onSend(() => {
+        socket.queueJSON({
+          type: 'response.created',
+          response: { id: 'resp_init_1' },
+          sequence_number: 0,
+        });
+        socket.queueJSON({
+          type: 'response.completed',
+          response: {
+            id: 'resp_done_1',
+            output: [],
+            usage: {},
+          },
+          sequence_number: 1,
+        });
+      });
+    };
+
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+    const request = {
+      systemInstructions: undefined,
+      input: 'ping',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: undefined,
+    };
+
+    await (model as any)._fetchResponse(request as any, false);
+    (fakeClient as any).timeout = 25;
+    (fakeClient as any)._options = {
+      ...((fakeClient as any)._options ?? {}),
+      timeout: 25,
+    };
+    const firstSocket = TestWebSocket.instances[0]!;
+    firstSocket.send = (() => {
+      firstSocket.close();
+      const error = new Error('WebSocket closed before send');
+      error.name = 'InvalidStateError';
+      throw error;
+    }) as TestWebSocket['send'];
+
+    const error = await (model as any)
+      ._fetchResponse(request as any, false)
+      .catch((caughtError: unknown) => caughtError);
+
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: true,
+      replaySafety: 'safe',
+    });
+    expect(TestWebSocket.instances).toHaveLength(2);
+    expect(TestWebSocket.instances[1]?.sent).toHaveLength(0);
   });
 
   it('reconnects when a reused websocket send throws ws readyState error', async () => {
@@ -2275,6 +2916,17 @@ describe('OpenAIResponsesWSModel', () => {
     await expect(queuedResponsePromise).rejects.toThrow(
       'Responses websocket request queue wait timed out after 25ms.',
     );
+    expect(
+      model.getRetryAdvice({
+        error: (queuedOutcome as any).error,
+        request: baseRequest as any,
+        stream: false,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      suggested: true,
+      replaySafety: 'safe',
+    });
   });
 
   it('does not send an already-aborted queued websocket request', async () => {
@@ -2422,6 +3074,51 @@ describe('OpenAIResponsesWSModel', () => {
       process.off('unhandledRejection', handler);
       await iterator.return?.();
     }
+  });
+
+  it('marks an abort after sending response.create as unsafe to replay', async () => {
+    const fakeClient = createFakeClient();
+    const abortController = new AbortController();
+
+    TestWebSocket.onCreate = (socket) => {
+      socket.onSend(() => {
+        abortController.abort();
+      });
+    };
+
+    const model = new OpenAIResponsesWSModel(fakeClient, 'gpt-ws');
+    const request = {
+      systemInstructions: undefined,
+      input: 'ping',
+      modelSettings: {},
+      tools: [],
+      outputType: 'text',
+      handoffs: [],
+      tracing: false,
+      signal: abortController.signal,
+    };
+    const rawStream = (await (model as any)._fetchResponse(
+      request as any,
+      true,
+    )) as AsyncIterable<OpenAIResponseStreamEvent>;
+
+    let error: unknown;
+    try {
+      await rawStream[Symbol.asyncIterator]().next();
+    } catch (caughtError) {
+      error = caughtError;
+    }
+
+    expect(
+      model.getRetryAdvice({
+        error,
+        request: request as any,
+        stream: true,
+        attempt: 1,
+      }),
+    ).toMatchObject({
+      replaySafety: 'unsafe',
+    });
   });
 
   it('refreshes auth only after a queued websocket request acquires the request lock', async () => {

@@ -379,6 +379,11 @@ export const AssistantMessageItem = MessageBase.extend({
   role: z.literal('assistant'),
 
   /**
+   * Whether this assistant message is intermediate commentary or a final answer.
+   */
+  phase: z.enum(['commentary', 'final_answer']).optional(),
+
+  /**
    * The status of the message.
    */
   status: z.enum(['in_progress', 'completed', 'incomplete']),
@@ -444,6 +449,34 @@ export type MessageItem = z.infer<typeof MessageItem>;
 // Tool call types
 // ----------------------------
 
+export const ToolCaller = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('direct') }),
+  z.object({
+    type: z.literal('program'),
+    callerId: z.string(),
+  }),
+]);
+
+export type ToolCaller = z.infer<typeof ToolCaller>;
+
+export const ProgramCallItem = ItemBase.extend({
+  type: z.literal('program'),
+  callId: z.string(),
+  code: z.string(),
+  fingerprint: z.string(),
+});
+
+export type ProgramCallItem = z.infer<typeof ProgramCallItem>;
+
+export const ProgramCallResultItem = ItemBase.extend({
+  type: z.literal('program_output'),
+  callId: z.string(),
+  output: z.string(),
+  status: z.enum(['completed', 'incomplete']),
+});
+
+export type ProgramCallResultItem = z.infer<typeof ProgramCallResultItem>;
+
 export const HostedToolCallItem = ItemBase.extend({
   type: z.literal('hosted_tool_call'),
   /**
@@ -468,6 +501,11 @@ export const HostedToolCallItem = ItemBase.extend({
    * The primary output of the tool call. Additional output might be in the `providerData` field.
    */
   output: z.string().optional(),
+
+  /**
+   * The execution context that invoked the hosted tool.
+   */
+  caller: ToolCaller.optional(),
 });
 
 export type HostedToolCallItem = z.infer<typeof HostedToolCallItem>;
@@ -498,6 +536,7 @@ export const FunctionCallItem = ItemBase.extend({
    * The arguments of the function call.
    */
   arguments: z.string(),
+  caller: ToolCaller.optional(),
 });
 
 export type FunctionCallItem = z.infer<typeof FunctionCallItem>;
@@ -538,6 +577,12 @@ export const ToolSearchCallItem = ItemBase.extend({
 export type ToolSearchCallItem = z.infer<typeof ToolSearchCallItem>;
 
 export const ToolSearchOutputItem = ItemBase.extend({
+  /**
+   * SDK-only discovery attribution, excluded from provider requests. Names must identify the
+   * same logical Agent across reused history. Missing or ambiguous ownership requires a new
+   * search; this field does not grant tool execution permissions.
+   */
+  toolSearchAgentName: z.string().optional(),
   type: z.literal('tool_search_output'),
   call_id: z.string().nullable().optional(),
   callId: z.string().nullable().optional(),
@@ -585,6 +630,7 @@ export const FunctionCallResultItem = ItemBase.extend({
    * The status of the tool call.
    */
   status: z.enum(['in_progress', 'completed', 'incomplete']),
+  caller: ToolCaller.optional(),
 
   /**
    * The output of the tool call.
@@ -665,6 +711,7 @@ export const ShellCallItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['in_progress', 'completed', 'incomplete']).optional(),
   action: ShellAction,
+  caller: ToolCaller.optional(),
 });
 
 export type ShellCallItem = z.infer<typeof ShellCallItem>;
@@ -692,8 +739,10 @@ export type ShellCallOutputContent = z.infer<typeof ShellCallOutputContent>;
 export const ShellCallResultItem = ItemBase.extend({
   type: z.literal('shell_call_output'),
   callId: z.string(),
+  status: z.enum(['in_progress', 'completed', 'incomplete']).optional(),
   maxOutputLength: z.number().optional(),
   output: z.array(ShellCallOutputContent),
+  caller: ToolCaller.optional(),
 });
 
 export type ShellCallResultItem = z.infer<typeof ShellCallResultItem>;
@@ -741,6 +790,7 @@ export const ApplyPatchCallItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['in_progress', 'completed']),
   operation: ApplyPatchOperation,
+  caller: ToolCaller.optional(),
 });
 
 export type ApplyPatchCallItem = z.infer<typeof ApplyPatchCallItem>;
@@ -750,11 +800,13 @@ export const ApplyPatchCallResultItem = ItemBase.extend({
   callId: z.string(),
   status: z.enum(['completed', 'failed']),
   output: z.string().optional(),
+  caller: ToolCaller.optional(),
 });
 
 export type ApplyPatchCallResultItem = z.infer<typeof ApplyPatchCallResultItem>;
 
 export const ToolCallItem = z.discriminatedUnion('type', [
+  ProgramCallItem,
   ComputerUseCallItem,
   ShellCallItem,
   ApplyPatchCallItem,
@@ -827,6 +879,8 @@ export const OutputModelItem = z.discriminatedUnion('type', [
   ToolSearchCallItem,
   ToolSearchOutputItem,
   HostedToolCallItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
   FunctionCallItem,
   ComputerUseCallItem,
   ShellCallItem,
@@ -848,6 +902,8 @@ export const ModelItem = z.union([
   ToolSearchCallItem,
   ToolSearchOutputItem,
   HostedToolCallItem,
+  ProgramCallItem,
+  ProgramCallResultItem,
   FunctionCallItem,
   ComputerUseCallItem,
   ShellCallItem,
@@ -910,6 +966,10 @@ export type UsageData = z.infer<typeof UsageData>;
 export const StreamEventTextStream = SharedBase.extend({
   type: z.literal('output_text_delta'),
   /**
+   * The ID of the output item this delta belongs to, when provided by the model.
+   */
+  itemId: z.string().optional(),
+  /**
    * The delta text that was streamed by the modelto the user.
    */
   delta: z.string(),
@@ -951,6 +1011,11 @@ export const StreamEventResponseCompleted = SharedBase.extend({
      * The usage data for the response.
      */
     usage: UsageData,
+
+    /**
+     * Provider usage captured before SDK normalization, when requested.
+     */
+    rawUsage: z.record(z.string(), z.unknown()).optional(),
 
     /**
      * The output from the model.

@@ -7,6 +7,7 @@ import {
   resetCurrentSpan,
   protocol,
   UserError,
+  ModelBehaviorError,
 } from '@openai/agents-core';
 import type {
   ModelRetryAdvice,
@@ -21,6 +22,7 @@ import type {
   SerializedOutputType,
 } from '@openai/agents-core';
 import OpenAI from 'openai';
+import type { WebSearchTool as WebSearchToolProviderData } from './types/providerData';
 import logger from './logger';
 import { OPENAI_RESPONSES_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
 import { getOpenAIRetryAdvice } from './retryAdvice';
@@ -53,16 +55,7 @@ import {
   splitResponsesTransportOverrides,
 } from './responsesTransportUtils';
 import type { OpenAIClient } from './openaiClient';
-import {
-  CodeInterpreterStatus,
-  FileSearchStatus,
-  ImageGenerationStatus,
-  WebSearchStatus,
-} from './tools';
-import {
-  camelOrSnakeToSnakeCase,
-  getSnakeCasedProviderDataWithoutReservedKeys,
-} from './utils/providerData';
+import { camelOrSnakeToSnakeCase } from './utils/providerData';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
 import {
   normalizeInstructions,
@@ -70,16 +63,54 @@ import {
   toRequestUsageEntry,
 } from './responsesUtils';
 import { ProviderData } from '@openai/agents-core/types';
+import { normalizeHostedMcpRequireApproval } from '@openai/agents-core/utils';
 import {
-  encodeUint8ArrayToBase64,
-  getToolSearchExecution,
-  getToolSearchProviderCallId,
-  normalizeHostedMcpRequireApproval,
-} from '@openai/agents-core/utils';
-import {
-  formatInlineData,
-  getInlineMediaType,
+  reportModelFailureUsage,
+  snapshotRawUsage,
 } from '@openai/agents-core/utils/internal';
+import {
+  getInputItems,
+  convertToOutputItem,
+  getPrompt,
+  isRecord,
+} from './openaiResponsesConverter';
+import type { ResponseOutputItemWithFunctionResult } from './openaiResponsesConverter';
+
+type ModelTracingParent = Parameters<typeof createResponseSpan>[1];
+
+type ResponsesEndpointTransport = 'http' | 'websocket';
+
+function isOfficialOpenAIEndpoint(
+  baseURL: string | URL | undefined,
+  transport: ResponsesEndpointTransport,
+): boolean {
+  if (!baseURL) {
+    return false;
+  }
+
+  try {
+    const parsedURL = new URL(baseURL);
+    if (parsedURL.hostname !== 'api.openai.com' || parsedURL.port.length > 0) {
+      return false;
+    }
+
+    if (transport === 'http') {
+      return parsedURL.protocol === 'https:';
+    }
+
+    return parsedURL.protocol === 'https:' || parsedURL.protocol === 'wss:';
+  } catch {
+    return false;
+  }
+}
+
+function getModelTracingParent(request: ModelRequest): ModelTracingParent {
+  return (
+    request as ModelRequest & {
+      _internal?: { tracingParent?: ModelTracingParent };
+    }
+  )._internal?.tracingParent;
+}
 
 type ToolChoice =
   | ToolChoiceOptions
@@ -112,161 +143,63 @@ type EnsuredResponsesWebSocketConnection = {
   reused: boolean;
 };
 
-type ResponseFunctionCallOutputListItem =
-  OpenAI.Responses.ResponseFunctionCallOutputItemList[number];
-
-type ExtendedFunctionCallOutput = Omit<
-  OpenAI.Responses.ResponseInputItem.FunctionCallOutput,
-  'output'
-> & {
-  output: string | ResponseFunctionCallOutputListItem[];
-};
-
-type ResponseOutputItemWithFunctionResult =
-  | OpenAI.Responses.ResponseOutputItem
-  | (OpenAI.Responses.ResponseFunctionToolCallOutputItem & {
-      name?: string;
-      function_name?: string;
-      namespace?: string;
-    })
-  | OpenAI.Responses.ResponseToolSearchCall
-  | OpenAI.Responses.ResponseToolSearchOutputItem;
-
-type OpenAIToolSearchOutputToolPayload = Record<string, any>;
-
-/**
- * Tool search outputs are replayed through agents-core protocol items, which use camelCase
- * field names, while the Responses API wire shape uses snake_case. Keep this codec even with
- * first-class upstream types because the local protocol still normalizes these payloads.
- */
-function toOpenAIToolSearchOutputToolPayload(
-  tool: OpenAIToolSearchOutputToolPayload,
-  _withinNamespace = false,
-): Record<string, any> {
-  if (!tool || typeof tool !== 'object' || Array.isArray(tool)) {
-    return tool as Record<string, any>;
-  }
-
-  if (tool.type === 'tool_reference' && typeof tool.functionName === 'string') {
-    return {
-      type: 'tool_reference',
-      function_name: tool.functionName,
-      ...(typeof tool.namespace === 'string'
-        ? { namespace: tool.namespace }
-        : {}),
-    };
-  }
-
-  if (tool.type === 'namespace' && Array.isArray(tool.tools)) {
-    return {
-      ...tool,
-      tools: tool.tools.map((entry: OpenAIToolSearchOutputToolPayload) =>
-        toOpenAIToolSearchOutputToolPayload(entry, true),
-      ),
-    };
-  }
-
-  if (tool.type === 'function') {
-    const { deferLoading, ...rest } = tool as Record<string, any>;
-    return {
-      ...rest,
-      ...(typeof deferLoading === 'boolean'
-        ? { defer_loading: deferLoading }
-        : {}),
-    };
-  }
-
-  return tool as Record<string, any>;
-}
-
-function fromOpenAIToolSearchOutputToolPayload(
-  tool: Record<string, any>,
-  _withinNamespace = false,
-): OpenAIToolSearchOutputToolPayload {
-  if (!tool || typeof tool !== 'object' || Array.isArray(tool)) {
-    return tool as OpenAIToolSearchOutputToolPayload;
-  }
-
-  if (
-    tool.type === 'tool_reference' &&
-    typeof tool.function_name === 'string'
-  ) {
-    return {
-      type: 'tool_reference',
-      functionName: tool.function_name,
-      ...(typeof tool.namespace === 'string'
-        ? { namespace: tool.namespace }
-        : {}),
-    };
-  }
-
-  if (tool.type === 'namespace' && Array.isArray(tool.tools)) {
-    return {
-      ...tool,
-      tools: tool.tools.map((entry: Record<string, any>) =>
-        fromOpenAIToolSearchOutputToolPayload(entry, true),
-      ),
-    };
-  }
-
-  if (tool.type === 'function') {
-    const { defer_loading, ...rest } = tool;
-    return {
-      ...rest,
-      ...(typeof defer_loading === 'boolean'
-        ? { deferLoading: defer_loading }
-        : {}),
-    };
-  }
-
-  return tool as OpenAIToolSearchOutputToolPayload;
-}
-
-type ResponseFunctionToolCallWithNamespace =
-  OpenAI.Responses.ResponseFunctionToolCall & {
-    namespace?: string;
-  };
 type ResponsesTool = OpenAI.Responses.Tool | Record<string, any>;
 
-type ResponseShellCallOutput =
-  OpenAI.Responses.ResponseInputItem.ShellCallOutput;
-type ResponseShellCallOutputContent =
-  OpenAI.Responses.ResponseFunctionShellCallOutputContent;
-type ResponseApplyPatchCallOutput =
-  OpenAI.Responses.ResponseInputItem.ApplyPatchCallOutput;
 type SerializedComputerTool = Extract<SerializedTool, { type: 'computer' }>;
+
 type SerializedShellTool = Extract<SerializedTool, { type: 'shell' }>;
+
 type SerializedShellEnvironment = NonNullable<
   SerializedShellTool['environment']
 >;
+
 type OpenAIShellEnvironment = NonNullable<
   OpenAI.Responses.FunctionShellTool['environment']
 >;
+
 type OpenAIShellNetworkPolicy =
   | OpenAI.Responses.ContainerNetworkPolicyAllowlist
   | OpenAI.Responses.ContainerNetworkPolicyDisabled;
+
 type OpenAINamespaceMemberTool =
   OpenAI.Responses.NamespaceTool['tools'][number];
-type OpenAIToolSearchStatus = 'in_progress' | 'completed' | 'incomplete';
+
 type SerializedShellContainerAutoEnvironment = Extract<
   SerializedShellEnvironment,
   { type: 'container_auto' }
 >;
+
 type SerializedShellContainerSkill = NonNullable<
   SerializedShellContainerAutoEnvironment['skills']
 >[number];
+
 type SerializedShellContainerNetworkPolicy =
   SerializedShellContainerAutoEnvironment['networkPolicy'];
 
+const replaySafeWebSocketErrors = new WeakSet<object>();
+
+const transientNeverSentWebSocketErrors = new WeakSet<object>();
+
+function markReplaySafeWebSocketError(error: unknown): void {
+  if (typeof error === 'object' && error !== null) {
+    replaySafeWebSocketErrors.add(error);
+  }
+}
+
+function markTransientNeverSentWebSocketError(error: unknown): void {
+  if (typeof error === 'object' && error !== null) {
+    transientNeverSentWebSocketErrors.add(error);
+  }
+}
+
 function isNeverSentWebSocketError(error: unknown): boolean {
-  if (isWebSocketNotOpenError(error)) {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    transientNeverSentWebSocketErrors.has(error)
+  ) {
     return true;
   }
-
-  const errorCause =
-    error instanceof Error
-      ? (error as Error & { cause?: unknown }).cause
-      : undefined;
 
   if (
     error instanceof ResponsesWebSocketInternalError &&
@@ -275,14 +208,34 @@ function isNeverSentWebSocketError(error: unknown): boolean {
     return true;
   }
 
-  if (
+  const errorCause =
+    error instanceof Error
+      ? (error as Error & { cause?: unknown }).cause
+      : undefined;
+
+  return (
     errorCause instanceof ResponsesWebSocketInternalError &&
     errorCause.code === 'connection_closed_before_opening'
-  ) {
-    return true;
-  }
+  );
+}
 
-  return false;
+function isReplaySafeWebSocketError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    replaySafeWebSocketErrors.has(error)
+  );
+}
+
+function isTransientConnectionSetupError(error: unknown): boolean {
+  return (
+    (error instanceof ResponsesWebSocketInternalError &&
+      error.code === 'connection_closed_before_opening') ||
+    (error instanceof Error &&
+      error.message.startsWith(
+        'Responses websocket connection timed out before opening after ',
+      ))
+  );
 }
 
 function isAmbiguousWebSocketReplayError(error: unknown): boolean {
@@ -306,6 +259,26 @@ function isAmbiguousWebSocketReplayError(error: unknown): boolean {
   );
 }
 
+function markUnsafeWebSocketReplayError(
+  error: unknown,
+  responseStarted: boolean,
+): void {
+  if (!(error instanceof Error)) {
+    return;
+  }
+
+  const replayError = error as Error & {
+    unsafeToReplay?: boolean;
+    responseStarted?: boolean;
+  };
+  if (replayError.unsafeToReplay !== true) {
+    replayError.unsafeToReplay = true;
+  }
+  if (responseStarted && replayError.responseStarted !== true) {
+    replayError.responseStarted = true;
+  }
+}
+
 function hasSerializedComputerDisplayMetadata(
   tool: SerializedComputerTool,
 ): tool is SerializedComputerTool & {
@@ -327,12 +300,14 @@ const HostedToolChoice = z.enum([
   'code_interpreter',
   'image_generation',
   'mcp',
+  'programmatic_tool_calling',
   // Specialized local tools
   'shell',
   'apply_patch',
 ]);
 
 const DefaultToolChoice = z.enum(['auto', 'required', 'none']);
+
 const BuiltinComputerToolChoice = z.enum([
   'computer',
   'computer_use',
@@ -381,16 +356,6 @@ function getToolChoice(
   }
 
   return { type: 'function', name: toolChoice };
-}
-
-function normalizeToolSearchStatus(
-  status?: string,
-): OpenAIToolSearchStatus | null {
-  return status === 'in_progress' ||
-    status === 'completed' ||
-    status === 'incomplete'
-    ? status
-    : null;
 }
 
 function hasBuiltinComputerTool(tools?: Array<{ type?: unknown }>): boolean {
@@ -651,6 +616,110 @@ function assertSupportedToolChoice(
   }
 }
 
+function collectProgrammaticToolConfiguration(tools: ResponsesTool[]): {
+  hasProgrammaticToolCalling: boolean;
+  hasToolSearch: boolean;
+  programmaticEligibleTools: ResponsesTool[];
+  programmaticOnlyTools: ResponsesTool[];
+} {
+  let hasProgrammaticToolCalling = false;
+  let hasToolSearch = false;
+  const programmaticEligibleTools: ResponsesTool[] = [];
+  const programmaticOnlyTools: ResponsesTool[] = [];
+
+  const visit = (tool: ResponsesTool) => {
+    if (tool.type === 'namespace' && Array.isArray(tool.tools)) {
+      for (const nestedTool of tool.tools) {
+        visit(nestedTool);
+      }
+      return;
+    }
+
+    if (tool.type === 'programmatic_tool_calling') {
+      hasProgrammaticToolCalling = true;
+      return;
+    }
+
+    if (tool.type === 'tool_search') {
+      hasToolSearch = true;
+    }
+
+    const allowedCallers = (tool as { allowed_callers?: unknown })
+      .allowed_callers;
+    if (
+      !Array.isArray(allowedCallers) ||
+      !allowedCallers.includes('programmatic')
+    ) {
+      return;
+    }
+
+    programmaticEligibleTools.push(tool);
+    if (!allowedCallers.includes('direct')) {
+      programmaticOnlyTools.push(tool);
+    }
+  };
+
+  for (const tool of tools) {
+    visit(tool);
+  }
+
+  return {
+    hasProgrammaticToolCalling,
+    hasToolSearch,
+    programmaticEligibleTools,
+    programmaticOnlyTools,
+  };
+}
+
+function describeResponsesTool(tool: ResponsesTool): string {
+  const name = (tool as { name?: unknown }).name;
+  return typeof name === 'string' ? name : String(tool.type);
+}
+
+function assertValidProgrammaticToolCallingConfiguration(
+  toolChoice: ToolChoice | undefined,
+  tools: ResponsesTool[],
+  options?: { allowPromptSuppliedTools?: boolean },
+): void {
+  const allowPromptSuppliedTools = options?.allowPromptSuppliedTools === true;
+  const {
+    hasProgrammaticToolCalling,
+    hasToolSearch,
+    programmaticEligibleTools,
+    programmaticOnlyTools,
+  } = collectProgrammaticToolConfiguration(tools);
+  const forcesProgrammaticToolCalling =
+    typeof toolChoice === 'object' &&
+    (toolChoice as { type?: unknown }).type === 'programmatic_tool_calling';
+
+  if (
+    forcesProgrammaticToolCalling &&
+    !hasProgrammaticToolCalling &&
+    !allowPromptSuppliedTools
+  ) {
+    throw new UserError(
+      'modelSettings.toolChoice="programmatic_tool_calling" requires programmaticToolCallingTool() in the agent tools.',
+    );
+  }
+
+  if (programmaticOnlyTools.length > 0 && !hasProgrammaticToolCalling) {
+    throw new UserError(
+      `Tools restricted to programmatic callers require programmaticToolCallingTool(). Affected tools: ${programmaticOnlyTools.map(describeResponsesTool).join(', ')}.`,
+    );
+  }
+
+  if (
+    hasProgrammaticToolCalling &&
+    !hasToolSearch &&
+    programmaticEligibleTools.length === 0 &&
+    !allowPromptSuppliedTools
+  ) {
+    throw new UserError(
+      'programmaticToolCallingTool() requires at least one tool whose allowedCallers includes "programmatic".',
+    );
+  }
+}
+
 function getCompatibleToolChoice(
   toolChoice: ToolChoice | undefined,
   tools: ResponsesTool[],
@@ -720,431 +789,6 @@ function getContextManagement(
   }
 
   return contextManagement.map((entry) => camelOrSnakeToSnakeCase(entry));
-}
-
-function normalizeFunctionCallOutputForRequest(
-  output: protocol.FunctionCallResultItem['output'],
-): string | ResponseFunctionCallOutputListItem[] {
-  if (typeof output === 'string') {
-    return output;
-  }
-
-  if (Array.isArray(output)) {
-    return output.map(convertStructuredOutputToRequestItem);
-  }
-
-  if (isRecord(output) && typeof output.type === 'string') {
-    if (output.type === 'text' && typeof output.text === 'string') {
-      return output.text;
-    }
-
-    if (output.type === 'image' || output.type === 'file') {
-      const structuredItems = convertLegacyToolOutputContent(
-        output as protocol.ToolCallOutputContent,
-      );
-      return structuredItems.map(convertStructuredOutputToRequestItem);
-    }
-  }
-
-  return String(output);
-}
-
-/**
- * Older tool integrations (and the Python SDK) still return their own `ToolOutput*` objects.
- * Translate those into the protocol `input_*` structures so the rest of the pipeline can stay
- * agnostic about who produced the data.
- */
-function convertLegacyToolOutputContent(
-  output: protocol.ToolCallOutputContent,
-): protocol.ToolCallStructuredOutput[] {
-  if (output.type === 'text') {
-    const structured: protocol.InputText = {
-      type: 'input_text',
-      text: output.text,
-    };
-    if (output.providerData) {
-      structured.providerData = output.providerData;
-    }
-    return [structured];
-  }
-
-  if (output.type === 'image') {
-    const structured: protocol.InputImage = {
-      type: 'input_image',
-    };
-
-    if (output.detail) {
-      structured.detail = output.detail;
-    }
-
-    const legacyImageUrl = (output as any).imageUrl;
-    const legacyFileId = (output as any).fileId;
-    const dataValue = (output as any).data;
-    const topLevelInlineMediaType = getInlineMediaType(
-      output as Record<string, any>,
-    );
-
-    if (typeof output.image === 'string' && output.image.length > 0) {
-      structured.image = output.image;
-    } else if (isRecord(output.image)) {
-      const imageObj = output.image as Record<string, any>;
-      const inlineMediaType =
-        getInlineMediaType(imageObj) ?? topLevelInlineMediaType;
-      if (typeof imageObj.url === 'string' && imageObj.url.length > 0) {
-        structured.image = imageObj.url;
-      } else if (
-        typeof imageObj.data === 'string' &&
-        imageObj.data.length > 0
-      ) {
-        structured.image = formatInlineData(imageObj.data, inlineMediaType);
-      } else if (
-        imageObj.data instanceof Uint8Array &&
-        imageObj.data.length > 0
-      ) {
-        structured.image = formatInlineData(imageObj.data, inlineMediaType);
-      } else {
-        const referencedId =
-          (typeof imageObj.fileId === 'string' &&
-            imageObj.fileId.length > 0 &&
-            imageObj.fileId) ||
-          (typeof imageObj.id === 'string' && imageObj.id.length > 0
-            ? imageObj.id
-            : undefined);
-        if (referencedId) {
-          structured.image = { id: referencedId };
-        }
-      }
-    } else if (
-      typeof legacyImageUrl === 'string' &&
-      legacyImageUrl.length > 0
-    ) {
-      structured.image = legacyImageUrl;
-    } else if (typeof legacyFileId === 'string' && legacyFileId.length > 0) {
-      structured.image = { id: legacyFileId };
-    } else {
-      let base64Data: string | undefined;
-      if (typeof dataValue === 'string' && dataValue.length > 0) {
-        base64Data = dataValue;
-      } else if (dataValue instanceof Uint8Array && dataValue.length > 0) {
-        base64Data = encodeUint8ArrayToBase64(dataValue);
-      }
-
-      if (base64Data) {
-        structured.image = formatInlineData(
-          base64Data,
-          topLevelInlineMediaType,
-        );
-      }
-    }
-
-    if (output.providerData) {
-      structured.providerData = output.providerData;
-    }
-
-    return [structured];
-  }
-
-  if (output.type === 'file') {
-    const structured: protocol.InputFile = {
-      type: 'input_file',
-    };
-
-    const fileValue = (output as any).file ?? output.file;
-    if (typeof fileValue === 'string') {
-      structured.file = fileValue;
-    } else if (isRecord(fileValue)) {
-      if (typeof fileValue.data === 'string' && fileValue.data.length > 0) {
-        structured.file = formatInlineData(
-          fileValue.data,
-          fileValue.mediaType ?? 'text/plain',
-        );
-      } else if (
-        fileValue.data instanceof Uint8Array &&
-        fileValue.data.length > 0
-      ) {
-        structured.file = formatInlineData(
-          fileValue.data,
-          fileValue.mediaType ?? 'text/plain',
-        );
-      } else if (
-        typeof fileValue.url === 'string' &&
-        fileValue.url.length > 0
-      ) {
-        structured.file = { url: fileValue.url };
-      } else {
-        const referencedId =
-          (typeof fileValue.id === 'string' &&
-            fileValue.id.length > 0 &&
-            fileValue.id) ||
-          (typeof (fileValue as any).fileId === 'string' &&
-          (fileValue as any).fileId.length > 0
-            ? (fileValue as any).fileId
-            : undefined);
-        if (referencedId) {
-          structured.file = { id: referencedId };
-        }
-      }
-
-      if (
-        typeof fileValue.filename === 'string' &&
-        fileValue.filename.length > 0
-      ) {
-        structured.filename = fileValue.filename;
-      }
-    }
-
-    if (!structured.file) {
-      const legacy = normalizeLegacyFileFromOutput(output as any);
-      if (legacy.file) {
-        structured.file = legacy.file;
-      }
-      if (legacy.filename) {
-        structured.filename = legacy.filename;
-      }
-    }
-    if (output.providerData) {
-      structured.providerData = output.providerData;
-    }
-
-    return [structured];
-  }
-
-  throw new UserError(
-    `Unsupported tool output type: ${JSON.stringify(output)}`,
-  );
-}
-
-/**
- * Converts the protocol-level structured output into the exact wire format expected by the
- * Responses API. Be careful to keep the snake_case property names the service requires here.
- */
-function convertStructuredOutputToRequestItem(
-  item: protocol.ToolCallStructuredOutput,
-): ResponseFunctionCallOutputListItem {
-  if (item.type === 'input_text') {
-    return {
-      type: 'input_text',
-      text: item.text,
-    };
-  }
-
-  if (item.type === 'input_image') {
-    const result: ResponseFunctionCallOutputListItem = { type: 'input_image' };
-
-    const imageValue = (item as any).image ?? (item as any).imageUrl;
-    if (typeof imageValue === 'string') {
-      result.image_url = imageValue;
-    } else if (isRecord(imageValue) && typeof imageValue.id === 'string') {
-      result.file_id = imageValue.id;
-    }
-
-    const legacyFileId = (item as any).fileId;
-    if (typeof legacyFileId === 'string') {
-      result.file_id = legacyFileId;
-    }
-
-    if (item.detail) {
-      result.detail = item.detail as any;
-    }
-
-    return result;
-  }
-
-  if (item.type === 'input_file') {
-    const result: ResponseFunctionCallOutputListItem = { type: 'input_file' };
-
-    if (typeof item.file === 'string') {
-      // String file values are treated as inline data or URLs; use { id: "file_..." } for OpenAI file IDs.
-      const value = item.file.trim();
-      if (value.startsWith('data:')) {
-        result.file_data = value;
-      } else if (value.startsWith('http://') || value.startsWith('https://')) {
-        result.file_url = value;
-      } else if (/^[A-Za-z0-9+/=]+$/.test(value)) {
-        result.file_data = value;
-      } else {
-        result.file_url = value;
-      }
-    } else if (
-      item.file &&
-      typeof item.file === 'object' &&
-      'id' in item.file &&
-      typeof (item.file as { id?: unknown }).id === 'string'
-    ) {
-      result.file_id = (item.file as { id: string }).id;
-    } else if (
-      item.file &&
-      typeof item.file === 'object' &&
-      'url' in item.file &&
-      typeof (item.file as { url?: unknown }).url === 'string'
-    ) {
-      result.file_url = (item.file as { url: string }).url;
-    }
-
-    const legacyFileData = (item as any).fileData;
-    if (typeof legacyFileData === 'string') {
-      result.file_data = legacyFileData;
-    }
-
-    const legacyFileUrl = (item as any).fileUrl;
-    if (typeof legacyFileUrl === 'string') {
-      result.file_url = legacyFileUrl;
-    }
-
-    const legacyFileId = (item as any).fileId;
-    if (typeof legacyFileId === 'string') {
-      result.file_id = legacyFileId;
-    }
-
-    if (item.filename) {
-      result.filename = item.filename;
-    }
-
-    return result;
-  }
-
-  throw new UserError(
-    `Unsupported structured tool output: ${JSON.stringify(item)}`,
-  );
-}
-
-function convertResponseFunctionCallOutputItemToStructured(
-  item: ResponseFunctionCallOutputListItem,
-): protocol.ToolCallStructuredOutput | null {
-  if (item.type === 'input_text') {
-    return {
-      type: 'input_text',
-      text: item.text,
-    };
-  }
-
-  if (item.type === 'input_image') {
-    const structured: protocol.InputImage = { type: 'input_image' };
-
-    if (typeof item.image_url === 'string' && item.image_url.length > 0) {
-      structured.image = item.image_url;
-    } else if (typeof item.file_id === 'string' && item.file_id.length > 0) {
-      structured.image = { id: item.file_id };
-    } else {
-      // As of 2025-10-30, conversations retrieval API may not include
-      // data url in image_url property; so skipping this pattern
-      logger.debug(
-        `Skipped the "input_image" output item from a tool call result because the OpenAI Conversations API response didn't include the required property (image_url or file_id).`,
-      );
-      return null;
-    }
-
-    if (item.detail) {
-      structured.detail = item.detail;
-    }
-
-    return structured;
-  }
-
-  if (item.type === 'input_file') {
-    const structured: protocol.InputFile = { type: 'input_file' };
-
-    if (typeof item.file_id === 'string' && item.file_id.length > 0) {
-      structured.file = { id: item.file_id };
-    } else if (typeof item.file_url === 'string' && item.file_url.length > 0) {
-      structured.file = { url: item.file_url };
-    } else if (
-      typeof item.file_data === 'string' &&
-      item.file_data.length > 0
-    ) {
-      structured.file = item.file_data;
-    }
-
-    if (item.filename) {
-      structured.filename = item.filename;
-    }
-
-    return structured;
-  }
-
-  const exhaustive: never = item;
-  throw new UserError(
-    `Unsupported structured tool output: ${JSON.stringify(exhaustive)}`,
-  );
-}
-
-function convertFunctionCallOutputToProtocol(
-  output: OpenAI.Responses.ResponseFunctionToolCallOutputItem['output'],
-): protocol.FunctionCallResultItem['output'] {
-  if (typeof output === 'string') {
-    return output;
-  }
-
-  if (Array.isArray(output)) {
-    return output
-      .map(convertResponseFunctionCallOutputItemToStructured)
-      .filter((s) => s !== null);
-  }
-
-  return '';
-}
-
-function normalizeLegacyFileFromOutput(value: Record<string, any>): {
-  file?: protocol.InputFile['file'];
-  filename?: string;
-} {
-  const filename =
-    typeof value.filename === 'string' && value.filename.length > 0
-      ? value.filename
-      : undefined;
-
-  const referencedId =
-    typeof value.id === 'string' && value.id.length > 0
-      ? value.id
-      : typeof value.fileId === 'string' && value.fileId.length > 0
-        ? value.fileId
-        : undefined;
-  if (referencedId) {
-    return { file: { id: referencedId }, filename };
-  }
-
-  if (typeof value.fileUrl === 'string' && value.fileUrl.length > 0) {
-    return { file: { url: value.fileUrl }, filename };
-  }
-
-  if (typeof value.fileData === 'string' && value.fileData.length > 0) {
-    return {
-      file: formatInlineData(value.fileData, value.mediaType ?? 'text/plain'),
-      filename,
-    };
-  }
-
-  if (value.fileData instanceof Uint8Array && value.fileData.length > 0) {
-    return {
-      file: formatInlineData(value.fileData, value.mediaType ?? 'text/plain'),
-      filename,
-    };
-  }
-
-  return {};
-}
-
-function isRecord(value: unknown): value is Record<string, any> {
-  return typeof value === 'object' && value !== null;
-}
-
-function getShellCallProviderDataForInput(
-  providerData: protocol.ShellCallItem['providerData'],
-): {
-  environment?: OpenAI.Responses.ResponseInputItem.ShellCall['environment'];
-} {
-  const normalized = camelOrSnakeToSnakeCase(providerData);
-  if (!isRecord(normalized)) {
-    return {};
-  }
-  const environment = normalized.environment;
-  if (!isRecord(environment)) {
-    return {};
-  }
-  return {
-    environment:
-      environment as OpenAI.Responses.ResponseInputItem.ShellCall['environment'],
-  };
 }
 
 function toOpenAIShellSkill(
@@ -1465,6 +1109,10 @@ function convertTool<_TContext = unknown>(
       description: tool.description,
       parameters: tool.parameters,
       strict: tool.strict,
+      ...(tool.allowedCallers
+        ? { allowed_callers: [...tool.allowedCallers] }
+        : {}),
+      ...(tool.outputSchema ? { output_schema: tool.outputSchema } : {}),
     };
     if (tool.deferLoading) {
       openaiTool.defer_loading = true;
@@ -1503,6 +1151,9 @@ function convertTool<_TContext = unknown>(
       tool: {
         type: 'shell',
         environment: toOpenAIShellEnvironment(tool.environment),
+        ...(tool.allowedCallers
+          ? { allowed_callers: [...tool.allowedCallers] }
+          : {}),
       } as OpenAI.Responses.FunctionShellTool,
       include: undefined,
     };
@@ -1510,14 +1161,15 @@ function convertTool<_TContext = unknown>(
     return {
       tool: {
         type: 'apply_patch',
+        ...(tool.allowedCallers
+          ? { allowed_callers: [...tool.allowedCallers] }
+          : {}),
       } as OpenAI.Responses.ApplyPatchTool,
       include: undefined,
     };
   } else if (tool.type === 'hosted_tool') {
     if (tool.providerData?.type === 'web_search') {
-      const webSearchTool: OpenAI.Responses.WebSearchTool & {
-        external_web_access?: boolean;
-      } = {
+      const webSearchTool: Omit<WebSearchToolProviderData, 'name'> = {
         type: 'web_search',
         user_location: tool.providerData.user_location,
         filters: tool.providerData.filters,
@@ -1527,9 +1179,18 @@ function convertTool<_TContext = unknown>(
         webSearchTool.external_web_access =
           tool.providerData.external_web_access;
       }
+      if (tool.providerData.search_content_types !== undefined) {
+        webSearchTool.search_content_types =
+          tool.providerData.search_content_types;
+      }
+      if (tool.providerData.image_settings !== undefined) {
+        webSearchTool.image_settings = tool.providerData.image_settings;
+      }
       return {
         tool: webSearchTool,
-        include: undefined,
+        include: webSearchTool.search_content_types?.includes('image')
+          ? ['web_search_call.results']
+          : undefined,
       };
     } else if (tool.providerData?.type === 'web_search_preview') {
       return {
@@ -1563,18 +1224,43 @@ function convertTool<_TContext = unknown>(
         tool: {
           type: 'code_interpreter',
           container: tool.providerData.container,
+          allowed_callers: tool.providerData.allowed_callers,
         },
         include: tool.providerData.include_outputs
           ? ['code_interpreter_call.outputs']
           : undefined,
       };
     } else if (tool.providerData?.type === 'tool_search') {
+      // Client search requires an explicit schema even for the built-in loader.
+      const isClient = tool.providerData.execution === 'client';
       return {
         tool: {
           type: 'tool_search',
           execution: tool.providerData.execution,
-          description: tool.providerData.description,
-          parameters: tool.providerData.parameters,
+          description:
+            tool.providerData.description ??
+            (isClient
+              ? 'Load tools by namespace or tool name before calling them.'
+              : undefined),
+          parameters:
+            tool.providerData.parameters ??
+            (isClient
+              ? {
+                  type: 'object',
+                  properties: {
+                    paths: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['paths'],
+                  additionalProperties: false,
+                }
+              : undefined),
+        },
+        include: undefined,
+      };
+    } else if (tool.providerData?.type === 'programmatic_tool_calling') {
+      return {
+        tool: {
+          type: 'programmatic_tool_calling',
         },
         include: undefined,
       };
@@ -1582,6 +1268,7 @@ function convertTool<_TContext = unknown>(
       return {
         tool: {
           type: 'image_generation',
+          action: tool.providerData.action,
           background: tool.providerData.background,
           input_fidelity: tool.providerData.input_fidelity,
           input_image_mask: tool.providerData.input_image_mask,
@@ -1607,6 +1294,7 @@ function convertTool<_TContext = unknown>(
         require_approval: convertMCPRequireApproval(
           tool.providerData.require_approval,
         ),
+        allowed_callers: tool.providerData.allowed_callers,
         server_description: tool.providerData.server_description,
       };
       if (tool.providerData.defer_loading === true) {
@@ -1655,1129 +1343,15 @@ function getHandoffTool(handoff: SerializedHandoff): OpenAI.Responses.Tool {
   };
 }
 
-function getInputMessageContent(
-  entry: protocol.UserContent,
-): OpenAI.Responses.ResponseInputContent {
-  if (entry.type === 'input_text') {
-    return {
-      type: 'input_text',
-      text: entry.text,
-      ...(entry.promptCacheBreakpoint
-        ? { prompt_cache_breakpoint: entry.promptCacheBreakpoint }
-        : {}),
-      ...getSnakeCasedProviderDataWithoutReservedKeys(entry.providerData, [
-        'type',
-        'text',
-      ]),
-    };
-  } else if (entry.type === 'input_image') {
-    const imageEntry: OpenAI.Responses.ResponseInputImage = {
-      type: 'input_image',
-      detail: (entry.detail ?? 'auto') as any,
-    };
-    if (typeof entry.image === 'string') {
-      imageEntry.image_url = entry.image;
-    } else if (entry.image && 'id' in entry.image) {
-      imageEntry.file_id = entry.image.id;
-    } else if (typeof (entry as any).imageUrl === 'string') {
-      imageEntry.image_url = (entry as any).imageUrl;
-    } else if (typeof (entry as any).fileId === 'string') {
-      imageEntry.file_id = (entry as any).fileId;
-    }
-    return {
-      ...imageEntry,
-      ...(entry.promptCacheBreakpoint
-        ? { prompt_cache_breakpoint: entry.promptCacheBreakpoint }
-        : {}),
-      ...getSnakeCasedProviderDataWithoutReservedKeys(entry.providerData, [
-        'type',
-        'detail',
-        'image_url',
-        'file_id',
-      ]),
-    };
-  } else if (entry.type === 'input_file') {
-    const fileEntry: OpenAI.Responses.ResponseInputFile = {
-      type: 'input_file',
-    };
-    if (typeof entry.file === 'string') {
-      const value = entry.file.trim();
-      if (value.startsWith('data:')) {
-        fileEntry.file_data = value;
-      } else if (value.startsWith('https://')) {
-        fileEntry.file_url = value;
-      } else if (/^[A-Za-z0-9+/=]+$/.test(value)) {
-        fileEntry.file_data = value;
-      } else {
-        throw new UserError(
-          `Unsupported string data for file input. If you're trying to pass an uploaded file's ID, use an object with the ID property instead.`,
-        );
-      }
-    } else if (
-      entry.file &&
-      typeof entry.file === 'object' &&
-      'id' in entry.file
-    ) {
-      fileEntry.file_id = entry.file.id;
-    } else if (
-      entry.file &&
-      typeof entry.file === 'object' &&
-      'url' in entry.file
-    ) {
-      fileEntry.file_url = entry.file.url;
-    }
-
-    const legacyFileData = (entry as any).fileData;
-    if (typeof legacyFileData === 'string') {
-      fileEntry.file_data = legacyFileData;
-    }
-    const legacyFileUrl = (entry as any).fileUrl;
-    if (typeof legacyFileUrl === 'string') {
-      fileEntry.file_url = legacyFileUrl;
-    }
-    const legacyFileId = (entry as any).fileId;
-    if (typeof legacyFileId === 'string') {
-      fileEntry.file_id = legacyFileId;
-    }
-    if (entry.filename) {
-      fileEntry.filename = entry.filename;
-    }
-    return {
-      ...fileEntry,
-      ...(entry.promptCacheBreakpoint
-        ? { prompt_cache_breakpoint: entry.promptCacheBreakpoint }
-        : {}),
-      ...getSnakeCasedProviderDataWithoutReservedKeys(entry.providerData, [
-        'type',
-        'file_data',
-        'file_url',
-        'file_id',
-        'filename',
-      ]),
-    };
-  }
-
-  throw new UserError(
-    `Unsupported input content type: ${JSON.stringify(entry)}`,
-  );
-}
-
-function getProviderDataField<T>(
-  providerData: unknown,
-  keys: readonly string[],
-): T | undefined {
-  if (
-    !providerData ||
-    typeof providerData !== 'object' ||
-    Array.isArray(providerData)
-  ) {
-    return undefined;
-  }
-
-  const record = providerData as Record<string, unknown>;
-  for (const key of keys) {
-    if (typeof record[key] !== 'undefined') {
-      return record[key] as T;
-    }
-  }
-
-  return undefined;
-}
-
-function getOutputMessageContent(
-  entry: protocol.AssistantContent,
-): OpenAI.Responses.ResponseOutputMessage['content'][number] {
-  if (entry.type === 'output_text') {
-    const annotations = getProviderDataField<
-      OpenAI.Responses.ResponseOutputText['annotations']
-    >(entry.providerData, ['annotations']);
-    const normalizedAnnotations: OpenAI.Responses.ResponseOutputText['annotations'] =
-      Array.isArray(annotations) ? annotations : [];
-    return {
-      type: 'output_text',
-      text: entry.text,
-      annotations: normalizedAnnotations,
-      ...getSnakeCasedProviderDataWithoutReservedKeys(entry.providerData, [
-        'type',
-        'text',
-        'annotations',
-      ]),
-    };
-  }
-
-  if (entry.type === 'refusal') {
-    return {
-      type: 'refusal',
-      refusal: entry.refusal,
-      ...getSnakeCasedProviderDataWithoutReservedKeys(entry.providerData, [
-        'type',
-        'refusal',
-      ]),
-    };
-  }
-
-  throw new UserError(
-    `Unsupported output content type: ${JSON.stringify(entry)}`,
-  );
-}
-
-function getMessageItem(
-  item: protocol.MessageItem,
-):
-  | OpenAI.Responses.ResponseInputMessageItem
-  | OpenAI.Responses.ResponseOutputMessage
-  | OpenAI.Responses.EasyInputMessage {
-  if (item.role === 'system') {
-    return {
-      id: item.id,
-      role: 'system',
-      content: item.content,
-      ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-        'id',
-        'role',
-        'content',
-      ]),
-    };
-  }
-
-  if (item.role === 'user') {
-    if (typeof item.content === 'string') {
-      return {
-        id: item.id,
-        role: 'user',
-        content: item.content,
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'id',
-          'role',
-          'content',
-        ]),
-      };
-    }
-
-    return {
-      id: item.id,
-      role: 'user',
-      content: item.content.map(getInputMessageContent),
-      ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-        'id',
-        'role',
-        'content',
-      ]),
-    };
-  }
-
-  if (item.role === 'assistant') {
-    const assistantMessage: OpenAI.Responses.ResponseOutputMessage = {
-      type: 'message',
-      id: item.id!,
-      role: 'assistant',
-      content: item.content.map(getOutputMessageContent),
-      status: item.status,
-      ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-        'type',
-        'id',
-        'role',
-        'content',
-        'status',
-      ]),
-    };
-    return assistantMessage;
-  }
-
-  throw new UserError(`Unsupported item ${JSON.stringify(item)}`);
-}
-
-function isMessageItem(item: protocol.ModelItem): item is protocol.MessageItem {
-  if (item.type === 'message') {
-    return true;
-  }
-
-  if (typeof item.type === 'undefined' && typeof item.role === 'string') {
-    return true;
-  }
-
-  return false;
-}
-
-function getPrompt(prompt: ModelRequest['prompt']):
-  | {
-      id: string;
-      version?: string;
-      variables?: Record<string, any>;
-    }
-  | undefined {
-  if (!prompt) {
-    return undefined;
-  }
-
-  const transformedVariables: Record<string, any> = {};
-
-  for (const [key, value] of Object.entries(prompt.variables ?? {})) {
-    if (typeof value === 'string') {
-      transformedVariables[key] = value;
-    } else if (typeof value === 'object') {
-      transformedVariables[key] = getInputMessageContent(value);
-    }
-  }
-
-  return {
-    id: prompt.promptId,
-    version: prompt.version,
-    variables: transformedVariables,
-  };
-}
-
-function getInputItems(
-  input: ModelRequest['input'],
-): OpenAI.Responses.ResponseInputItem[] {
-  if (typeof input === 'string') {
-    return [
-      {
-        role: 'user',
-        content: input,
-      },
-    ];
-  }
-
-  return input.map((item): OpenAI.Responses.ResponseInputItem => {
-    if (isMessageItem(item)) {
-      return getMessageItem(item);
-    }
-
-    if (item.type === 'tool_search_call') {
-      const status = normalizeToolSearchStatus(item.status);
-      const callId = getToolSearchProviderCallId(item);
-      const execution = getToolSearchExecution(item);
-      const toolSearchCall: OpenAI.Responses.ResponseInputItem.ToolSearchCall =
-        {
-          type: 'tool_search_call',
-          id: item.id,
-          ...(status !== null ? { status } : {}),
-          arguments: item.arguments,
-          ...(callId ? { call_id: callId } : {}),
-          ...(execution ? { execution } : {}),
-          ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-            'type',
-            'id',
-            'status',
-            'arguments',
-            'call_id',
-            'callId',
-            'execution',
-          ]),
-        };
-      return toolSearchCall;
-    }
-
-    if (item.type === 'tool_search_output') {
-      const status = normalizeToolSearchStatus(item.status);
-      const callId = getToolSearchProviderCallId(item);
-      const execution = getToolSearchExecution(item);
-      const toolSearchOutput: OpenAI.Responses.ResponseToolSearchOutputItemParam =
-        {
-          type: 'tool_search_output',
-          id: item.id,
-          ...(status !== null ? { status } : {}),
-          tools: item.tools.map(
-            (tool) =>
-              toOpenAIToolSearchOutputToolPayload(
-                tool,
-              ) as OpenAI.Responses.Tool,
-          ),
-          ...(callId ? { call_id: callId } : {}),
-          ...(execution ? { execution } : {}),
-          ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-            'type',
-            'id',
-            'status',
-            'tools',
-            'call_id',
-            'callId',
-            'execution',
-          ]),
-        };
-      return toolSearchOutput;
-    }
-
-    if (item.type === 'function_call') {
-      const entry: ResponseFunctionToolCallWithNamespace = {
-        id: item.id,
-        type: 'function_call',
-        name: item.name,
-        call_id: item.callId,
-        arguments: item.arguments,
-        status: item.status,
-        ...(typeof item.namespace === 'string'
-          ? { namespace: item.namespace }
-          : {}),
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'id',
-          'type',
-          'name',
-          'call_id',
-          'arguments',
-          'status',
-          'namespace',
-        ]),
-      };
-
-      return entry;
-    }
-
-    if (item.type === 'function_call_result') {
-      const normalizedOutput = normalizeFunctionCallOutputForRequest(
-        item.output,
-      );
-
-      const entry: ExtendedFunctionCallOutput = {
-        type: 'function_call_output',
-        id: item.id,
-        call_id: item.callId,
-        output: normalizedOutput,
-        status: item.status,
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'type',
-          'id',
-          'call_id',
-          'output',
-          'status',
-          'namespace',
-        ]),
-      };
-      return entry as unknown as OpenAI.Responses.ResponseInputItem.FunctionCallOutput;
-    }
-
-    if (item.type === 'reasoning') {
-      const encryptedContent = getProviderDataField<string>(item.providerData, [
-        'encryptedContent',
-        'encrypted_content',
-      ]);
-      const entry: OpenAI.Responses.ResponseReasoningItem = {
-        id: item.id!,
-        type: 'reasoning',
-        summary: item.content.map((content) => ({
-          type: 'summary_text',
-          text: content.text,
-          ...getSnakeCasedProviderDataWithoutReservedKeys(
-            content.providerData,
-            ['type', 'text'],
-          ),
-        })),
-        ...(typeof encryptedContent === 'string'
-          ? { encrypted_content: encryptedContent }
-          : {}),
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'id',
-          'type',
-          'summary',
-          'encrypted_content',
-        ]),
-      };
-      return entry;
-    }
-
-    if (item.type === 'computer_call') {
-      const pendingSafetyChecks = getProviderDataField<
-        OpenAI.Responses.ResponseComputerToolCall['pending_safety_checks']
-      >(item.providerData, ['pendingSafetyChecks', 'pending_safety_checks']);
-      const batchedActions = Array.isArray(
-        (item as { actions?: unknown }).actions,
-      )
-        ? ((item as { actions?: OpenAI.Responses.ComputerActionList })
-            .actions ?? [])
-        : [];
-      const actionPayload =
-        batchedActions.length > 0
-          ? {
-              action: item.action ?? batchedActions[0],
-              actions: batchedActions,
-            }
-          : item.action
-            ? { action: item.action }
-            : {};
-      // The live API rejects empty pending_safety_checks on replayed computer calls.
-      const entry = {
-        type: 'computer_call',
-        call_id: item.callId,
-        id: item.id!,
-        status: item.status,
-        ...(Array.isArray(pendingSafetyChecks) && pendingSafetyChecks.length > 0
-          ? { pending_safety_checks: pendingSafetyChecks }
-          : {}),
-        ...actionPayload,
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'type',
-          'call_id',
-          'id',
-          'action',
-          'actions',
-          'status',
-          'pending_safety_checks',
-        ]),
-      };
-
-      return entry as unknown as OpenAI.Responses.ResponseComputerToolCall;
-    }
-
-    if (item.type === 'computer_call_result') {
-      const acknowledgedSafetyChecks = getProviderDataField<
-        OpenAI.Responses.ResponseInputItem.ComputerCallOutput['acknowledged_safety_checks']
-      >(item.providerData, [
-        'acknowledgedSafetyChecks',
-        'acknowledged_safety_checks',
-      ]);
-      const entry: OpenAI.Responses.ResponseInputItem.ComputerCallOutput = {
-        type: 'computer_call_output',
-        id: item.id,
-        call_id: item.callId,
-        output: buildResponseOutput(item),
-        status: item.providerData?.status,
-        ...(Array.isArray(acknowledgedSafetyChecks) &&
-        acknowledgedSafetyChecks.length > 0
-          ? { acknowledged_safety_checks: acknowledgedSafetyChecks }
-          : {}),
-        ...getSnakeCasedProviderDataWithoutReservedKeys(item.providerData, [
-          'type',
-          'id',
-          'call_id',
-          'output',
-          'status',
-          'acknowledged_safety_checks',
-        ]),
-      };
-      return entry;
-    }
-
-    if (item.type === 'shell_call') {
-      const action: OpenAI.Responses.ResponseInputItem.ShellCall['action'] = {
-        commands: item.action.commands,
-        timeout_ms:
-          typeof item.action.timeoutMs === 'number'
-            ? item.action.timeoutMs
-            : null,
-        max_output_length:
-          typeof item.action.maxOutputLength === 'number'
-            ? item.action.maxOutputLength
-            : null,
-      };
-      const shellProviderData = getShellCallProviderDataForInput(
-        item.providerData,
-      );
-
-      const entry: OpenAI.Responses.ResponseInputItem.ShellCall = {
-        type: 'shell_call',
-        id: item.id,
-        call_id: item.callId,
-        status: item.status ?? 'in_progress',
-        action,
-        ...shellProviderData,
-      };
-
-      return entry;
-    }
-
-    if (item.type === 'shell_call_output') {
-      const shellOutputs: protocol.ShellCallOutputContent[] = item.output;
-      const sanitizedOutputs: ResponseShellCallOutputContent[] =
-        shellOutputs.map((entry) => {
-          const outcome = entry?.outcome;
-          const exitCode = outcome?.type === 'exit' ? outcome.exitCode : null;
-          return {
-            stdout: typeof entry?.stdout === 'string' ? entry.stdout : '',
-            stderr: typeof entry?.stderr === 'string' ? entry.stderr : '',
-            outcome:
-              outcome?.type === 'timeout'
-                ? { type: 'timeout' }
-                : { type: 'exit', exit_code: exitCode ?? 0 },
-          } as ResponseShellCallOutputContent;
-        });
-
-      const entry: OpenAI.Responses.ResponseInputItem.ShellCallOutput & {
-        max_output_length?: number;
-      } = {
-        type: 'shell_call_output',
-        call_id: item.callId,
-        output: sanitizedOutputs,
-        id: item.id ?? undefined,
-      };
-      if (typeof item.maxOutputLength === 'number') {
-        entry.max_output_length = item.maxOutputLength;
-      }
-
-      return entry;
-    }
-
-    if (item.type === 'apply_patch_call') {
-      if (!item.operation) {
-        throw new UserError('apply_patch_call missing operation');
-      }
-      const entry: OpenAI.Responses.ResponseInputItem.ApplyPatchCall = {
-        type: 'apply_patch_call',
-        id: item.id ?? undefined,
-        call_id: item.callId,
-        status: item.status ?? 'in_progress',
-        operation: item.operation,
-      };
-
-      return entry;
-    }
-
-    if (item.type === 'apply_patch_call_output') {
-      const entry: OpenAI.Responses.ResponseInputItem.ApplyPatchCallOutput = {
-        type: 'apply_patch_call_output',
-        id: item.id ?? undefined,
-        call_id: item.callId,
-        status: item.status ?? 'completed',
-        output: item.output ?? undefined,
-      };
-
-      return entry;
-    }
-
-    if (item.type === 'hosted_tool_call') {
-      if (
-        item.providerData?.type === 'web_search_call' ||
-        item.providerData?.type === 'web_search' // for backward compatibility
-      ) {
-        const providerData = camelOrSnakeToSnakeCase(item.providerData) ?? {};
-        const hasAction = providerData.action !== undefined;
-        const hasValidAction =
-          isRecord(providerData.action) &&
-          typeof providerData.action.type === 'string';
-        if (hasAction && !hasValidAction) {
-          throw new UserError('web_search_call invalid action');
-        }
-        const entry = {
-          ...providerData, // place here to prioritize the below fields
-          type: 'web_search_call',
-          id: item.id!,
-          status: WebSearchStatus.parse(item.status ?? 'failed'),
-        } as OpenAI.Responses.ResponseInputItem;
-        if (hasValidAction) {
-          (entry as OpenAI.Responses.ResponseFunctionWebSearch).action =
-            providerData.action as OpenAI.Responses.ResponseFunctionWebSearch['action'];
-        }
-
-        return entry;
-      }
-
-      if (
-        item.providerData?.type === 'file_search_call' ||
-        item.providerData?.type === 'file_search' // for backward compatibility
-      ) {
-        const entry: OpenAI.Responses.ResponseFileSearchToolCall = {
-          ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
-          type: 'file_search_call',
-          id: item.id!,
-          status: FileSearchStatus.parse(item.status ?? 'failed'),
-          queries: item.providerData?.queries ?? [],
-          results: item.providerData?.results,
-        };
-
-        return entry;
-      }
-
-      if (
-        item.providerData?.type === 'code_interpreter_call' ||
-        item.providerData?.type === 'code_interpreter' // for backward compatibility
-      ) {
-        const entry: OpenAI.Responses.ResponseCodeInterpreterToolCall = {
-          ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
-          type: 'code_interpreter_call',
-          id: item.id!,
-          code: item.providerData?.code ?? '',
-          // This property used to be results, so keeping both for backward compatibility
-          // That said, this property cannot be passed from a user, so it's just API's internal data.
-          outputs:
-            item.providerData?.outputs ?? item.providerData?.results ?? [],
-          status: CodeInterpreterStatus.parse(item.status ?? 'failed'),
-          container_id: item.providerData?.container_id,
-        };
-
-        return entry;
-      }
-
-      if (
-        item.providerData?.type === 'image_generation_call' ||
-        item.providerData?.type === 'image_generation' // for backward compatibility
-      ) {
-        const entry: OpenAI.Responses.ResponseInputItem.ImageGenerationCall = {
-          ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
-          type: 'image_generation_call',
-          id: item.id!,
-          result: item.providerData?.result ?? null,
-          status: ImageGenerationStatus.parse(item.status ?? 'failed'),
-        };
-
-        return entry;
-      }
-
-      if (
-        item.providerData?.type === 'mcp_list_tools' ||
-        item.name === 'mcp_list_tools'
-      ) {
-        const providerData =
-          item.providerData as ProviderData.HostedMCPListTools;
-        const entry: OpenAI.Responses.ResponseInputItem.McpListTools = {
-          ...camelOrSnakeToSnakeCase(item.providerData),
-          type: 'mcp_list_tools',
-          id: item.id!,
-          tools: camelOrSnakeToSnakeCase(providerData.tools) as any,
-          server_label: providerData.server_label,
-          error: providerData.error,
-        };
-        return entry;
-      } else if (
-        item.providerData?.type === 'mcp_approval_request' ||
-        item.name === 'mcp_approval_request'
-      ) {
-        const providerData =
-          item.providerData as ProviderData.HostedMCPApprovalRequest;
-        const entry: OpenAI.Responses.ResponseInputItem.McpApprovalRequest = {
-          ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
-          type: 'mcp_approval_request',
-          id: providerData.id ?? item.id!,
-          name: providerData.name,
-          arguments: providerData.arguments,
-          server_label: providerData.server_label,
-        };
-        return entry;
-      } else if (
-        item.providerData?.type === 'mcp_approval_response' ||
-        item.name === 'mcp_approval_response'
-      ) {
-        const providerData =
-          item.providerData as ProviderData.HostedMCPApprovalResponse;
-        const entry: OpenAI.Responses.ResponseInputItem.McpApprovalResponse = {
-          ...camelOrSnakeToSnakeCase(providerData),
-          type: 'mcp_approval_response',
-          id: providerData.id,
-          approve: providerData.approve,
-          approval_request_id: providerData.approval_request_id,
-          reason: providerData.reason,
-        };
-        return entry;
-      } else if (
-        item.providerData?.type === 'mcp_call' ||
-        item.name === 'mcp_call'
-      ) {
-        const providerData = item.providerData as ProviderData.HostedMCPCall;
-        const entry: OpenAI.Responses.ResponseInputItem.McpCall = {
-          // output, which can be a large text string, is optional here, so we don't include it
-          // output: item.output,
-          ...camelOrSnakeToSnakeCase(providerData), // place here to prioritize the below fields
-          type: 'mcp_call',
-          id: providerData.id ?? item.id!,
-          name: providerData.name,
-          arguments: providerData.arguments,
-          server_label: providerData.server_label,
-          error: providerData.error,
-        };
-        return entry;
-      }
-
-      throw new UserError(
-        `Unsupported built-in tool call type: ${JSON.stringify(item)}`,
-      );
-    }
-
-    if (item.type === 'compaction') {
-      const encryptedContent =
-        (item as any).encrypted_content ?? (item as any).encryptedContent;
-      if (typeof encryptedContent !== 'string') {
-        throw new UserError('Compaction item missing encrypted_content');
-      }
-      return {
-        type: 'compaction',
-        id: item.id ?? undefined,
-        encrypted_content: encryptedContent,
-      } as OpenAI.Responses.ResponseInputItem;
-    }
-
-    if (item.type === 'unknown') {
-      return {
-        ...camelOrSnakeToSnakeCase(item.providerData), // place here to prioritize the below fields
-        id: item.id,
-      } as OpenAI.Responses.ResponseInputItem;
-    }
-
-    const exhaustive = item satisfies never;
-    throw new UserError(`Unsupported item ${JSON.stringify(exhaustive)}`);
-  });
-}
-
-// As of May 29, the output is always screenshot putput
-function buildResponseOutput(
-  item: protocol.ComputerCallResultItem,
-): OpenAI.Responses.ResponseComputerToolCallOutputScreenshot {
-  return {
-    type: 'computer_screenshot',
-    image_url: item.output.data,
-  };
-}
-
-function convertToMessageContentItem(
-  item: OpenAI.Responses.ResponseOutputMessage['content'][number],
-): protocol.AssistantContent {
-  if (item.type === 'output_text') {
-    const { type, text, ...providerData } = item;
-    return {
-      type,
-      text,
-      ...(Object.keys(providerData).length > 0 ? { providerData } : {}),
-    };
-  }
-
-  if (item.type === 'refusal') {
-    const { type, refusal, ...providerData } = item;
-    return {
-      type,
-      refusal,
-      ...(Object.keys(providerData).length > 0 ? { providerData } : {}),
-    };
-  }
-
-  throw new Error(`Unsupported message content type: ${JSON.stringify(item)}`);
-}
-
-function convertToOutputItem(
-  items: ResponseOutputItemWithFunctionResult[],
-): protocol.OutputModelItem[] {
-  return items.map((item) => {
-    if (item.type === 'message') {
-      const { id, type, role, content, status, ...providerData } = item;
-      return {
-        id,
-        type,
-        role,
-        content: content.map(convertToMessageContentItem),
-        status,
-        providerData,
-      };
-    } else if (item.type === 'tool_search_call') {
-      const {
-        id,
-        type: _type,
-        status,
-        arguments: args,
-        ...providerData
-      } = item as OpenAI.Responses.ResponseToolSearchCall & Record<string, any>;
-      const output: protocol.ToolSearchCallItem = {
-        type: 'tool_search_call',
-        id,
-        status,
-        arguments: args,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'tool_search_output') {
-      const {
-        id,
-        type: _type,
-        status,
-        tools,
-        ...providerData
-      } = item as OpenAI.Responses.ResponseToolSearchOutputItem &
-        Record<string, any>;
-      const output: protocol.ToolSearchOutputItem = {
-        type: 'tool_search_output',
-        id,
-        status,
-        tools: Array.isArray(tools)
-          ? (tools.map((tool) =>
-              fromOpenAIToolSearchOutputToolPayload(tool),
-            ) as any)
-          : [],
-        providerData,
-      };
-      return output;
-    } else if (
-      item.type === 'file_search_call' ||
-      item.type === 'web_search_call' ||
-      item.type === 'image_generation_call' ||
-      item.type === 'code_interpreter_call'
-    ) {
-      const { status, ...remainingItem } = item;
-      let outputData = undefined;
-      if ('result' in remainingItem && remainingItem.result !== null) {
-        // type: "image_generation_call"
-        outputData = remainingItem.result;
-        delete (remainingItem as any).result;
-      }
-      const output: protocol.HostedToolCallItem = {
-        type: 'hosted_tool_call',
-        id: item.id!,
-        name: item.type,
-        status,
-        output: outputData,
-        providerData: remainingItem,
-      };
-      return output;
-    } else if (item.type === 'function_call') {
-      const functionCall = item as ResponseFunctionToolCallWithNamespace;
-      const {
-        call_id,
-        name,
-        namespace,
-        status,
-        arguments: args,
-        ...providerData
-      } = functionCall;
-      const output: protocol.FunctionCallItem = {
-        type: 'function_call',
-        id: functionCall.id!,
-        callId: call_id,
-        name,
-        ...(typeof namespace === 'string' ? { namespace } : {}),
-        status,
-        arguments: args,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'function_call_output') {
-      const {
-        call_id,
-        status,
-        output: rawOutput,
-        name: toolName,
-        function_name: functionName,
-        namespace,
-        ...providerData
-      } = item as OpenAI.Responses.ResponseFunctionToolCallOutputItem & {
-        name?: string;
-        function_name?: string;
-        namespace?: string;
-      };
-      const output: protocol.FunctionCallResultItem = {
-        type: 'function_call_result',
-        id: item.id,
-        callId: call_id,
-        name: toolName ?? functionName ?? call_id,
-        ...(typeof namespace === 'string' ? { namespace } : {}),
-        status: status ?? 'completed',
-        output: convertFunctionCallOutputToProtocol(rawOutput),
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'computer_call') {
-      const { call_id, status, action, actions, ...providerData } = item;
-      const normalizedActions =
-        Array.isArray(actions) && actions.length > 0 ? actions : undefined;
-      if (!normalizedActions && !action) {
-        throw new UserError(
-          `Unsupported computer call item without an action or actions: ${JSON.stringify(item)}`,
-        );
-      }
-      const output: protocol.ComputerUseCallItem = {
-        type: 'computer_call',
-        id: item.id!,
-        callId: call_id,
-        status,
-        action: action ?? normalizedActions?.[0],
-        ...(normalizedActions ? { actions: normalizedActions } : {}),
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'shell_call') {
-      const { call_id, status, action, ...providerData } = item;
-      const shellAction: protocol.ShellAction = {
-        commands: Array.isArray(action?.commands) ? action.commands : [],
-      };
-      const timeout = action?.timeout_ms;
-      if (typeof timeout === 'number') {
-        shellAction.timeoutMs = timeout;
-      }
-      const maxOutputLength = action?.max_output_length;
-      if (typeof maxOutputLength === 'number') {
-        shellAction.maxOutputLength = maxOutputLength;
-      }
-      const output: protocol.ShellCallItem = {
-        type: 'shell_call',
-        id: item.id ?? undefined,
-        callId: call_id,
-        status: status ?? 'in_progress',
-        action: shellAction,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'shell_call_output') {
-      const {
-        call_id,
-        output: responseOutput,
-        max_output_length,
-        ...providerData
-      } = item as ResponseShellCallOutput;
-      let normalizedOutput: protocol.ShellCallOutputContent[] = [];
-      if (Array.isArray(responseOutput)) {
-        normalizedOutput = responseOutput.map((entry) => ({
-          stdout: typeof entry?.stdout === 'string' ? entry.stdout : '',
-          stderr: typeof entry?.stderr === 'string' ? entry.stderr : '',
-          outcome:
-            entry?.outcome?.type === 'timeout'
-              ? { type: 'timeout' as const }
-              : {
-                  type: 'exit' as const,
-                  exitCode:
-                    typeof entry?.outcome?.exit_code === 'number'
-                      ? entry.outcome.exit_code
-                      : null,
-                },
-        }));
-      }
-      const output: protocol.ShellCallResultItem = {
-        type: 'shell_call_output',
-        id: item.id ?? undefined,
-        callId: call_id,
-        output: normalizedOutput,
-        providerData,
-      };
-      if (typeof max_output_length === 'number') {
-        output.maxOutputLength = max_output_length;
-      }
-      return output;
-    } else if (item.type === 'apply_patch_call') {
-      const { call_id, status, operation, ...providerData } = item;
-      if (!operation) {
-        throw new UserError('apply_patch_call missing operation');
-      }
-
-      let normalizedOperation: protocol.ApplyPatchOperation;
-      switch (operation.type) {
-        case 'create_file':
-          normalizedOperation = {
-            type: 'create_file',
-            path: operation.path,
-            diff: operation.diff,
-          };
-          break;
-        case 'delete_file':
-          normalizedOperation = {
-            type: 'delete_file',
-            path: operation.path,
-          };
-          break;
-        case 'update_file':
-          normalizedOperation = {
-            type: 'update_file',
-            path: operation.path,
-            diff: operation.diff,
-          };
-          break;
-        default:
-          throw new UserError('Unknown apply_patch operation type');
-      }
-
-      const output: protocol.ApplyPatchCallItem = {
-        type: 'apply_patch_call',
-        id: item.id ?? undefined,
-        callId: call_id,
-        status: status ?? 'in_progress',
-        operation: normalizedOperation,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'apply_patch_call_output') {
-      const {
-        call_id,
-        status,
-        output: responseOutput,
-        ...providerData
-      } = item as unknown as ResponseApplyPatchCallOutput;
-      const output: protocol.ApplyPatchCallResultItem = {
-        type: 'apply_patch_call_output',
-        id: item.id ?? undefined,
-        callId: call_id,
-        status,
-        output: typeof responseOutput === 'string' ? responseOutput : undefined,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'mcp_list_tools') {
-      const { ...providerData } = item;
-      const output: protocol.HostedToolCallItem = {
-        type: 'hosted_tool_call',
-        id: item.id!,
-        name: item.type,
-        status: 'completed',
-        output: undefined,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'mcp_approval_request') {
-      const { ...providerData } = item;
-      const output: protocol.HostedToolCallItem = {
-        type: 'hosted_tool_call',
-        id: item.id!,
-        name: 'mcp_approval_request',
-        status: 'completed',
-        output: undefined,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'mcp_call') {
-      // Avoiding to duplicate potentially large output data
-      const { output: outputData, ...providerData } = item;
-      const output: protocol.HostedToolCallItem = {
-        type: 'hosted_tool_call',
-        id: item.id!,
-        name: item.type,
-        status: 'completed',
-        output: outputData || undefined,
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'reasoning') {
-      // Avoiding to duplicate potentially large summary data
-      const { summary, ...providerData } = item;
-      const output: protocol.ReasoningItem = {
-        type: 'reasoning',
-        id: item.id!,
-        content: summary.map((content) => {
-          // Avoiding to duplicate potentially large text
-          const { text, ...remainingContent } = content;
-          return {
-            type: 'input_text',
-            text,
-            providerData: remainingContent,
-          };
-        }),
-        providerData,
-      };
-      return output;
-    } else if (item.type === 'compaction') {
-      const { encrypted_content, created_by, ...providerData } = item as {
-        encrypted_content?: string;
-        created_by?: string;
-        id?: string;
-      };
-      if (typeof encrypted_content !== 'string') {
-        throw new UserError('Compaction item missing encrypted_content');
-      }
-      const output: protocol.CompactionItem = {
-        type: 'compaction',
-        id: item.id ?? undefined,
-        encrypted_content,
-        created_by,
-        providerData,
-      };
-      return output;
-    }
-
-    return {
-      type: 'unknown',
-      id: item.id,
-      providerData: item,
-    };
-  });
-}
-
-export { getToolChoice, convertTool, getInputItems, convertToOutputItem };
+export { getToolChoice, convertTool };
+export { getInputItems, convertToOutputItem } from './openaiResponsesConverter';
 
 const TERMINAL_RESPONSES_STREAM_EVENT_TYPES = new Set([
   'response.completed',
   'response.failed',
   'response.incomplete',
   'response.error',
+  'error',
 ]);
 
 function isTerminalResponsesStreamEventType(
@@ -2789,13 +1363,71 @@ function isTerminalResponsesStreamEventType(
   );
 }
 
+type UnsuccessfulResponseError = ModelBehaviorError & {
+  readonly unsafeToReplay: true;
+  readonly responseStarted: true;
+};
+
+function getUnsuccessfulResponseTerminalType(
+  response: OpenAI.Responses.Response | undefined,
+  eventType?: string,
+): string | undefined {
+  if (
+    eventType === 'response.failed' ||
+    eventType === 'response.incomplete' ||
+    eventType === 'response.error' ||
+    eventType === 'error' ||
+    (eventType === 'response.completed' && !response)
+  ) {
+    return eventType;
+  }
+
+  const status = (response as { status?: unknown } | undefined)?.status;
+  return status === 'failed' || status === 'incomplete'
+    ? `response.${status}`
+    : undefined;
+}
+
+function createUnsuccessfulResponseError(
+  terminalType: string,
+  request: ModelRequest,
+  usage?: Usage,
+): UnsuccessfulResponseError {
+  const error = new ModelBehaviorError(
+    terminalType === 'response.completed'
+      ? 'OpenAI Responses terminal event "response.completed" is missing its required response payload.'
+      : `OpenAI Responses request ended with unsuccessful terminal state "${terminalType}".`,
+  ) as UnsuccessfulResponseError;
+  Object.defineProperties(error, {
+    unsafeToReplay: { value: true },
+    responseStarted: { value: true },
+  });
+  if (usage) {
+    reportModelFailureUsage(request, error, usage);
+  }
+  return error;
+}
+
 type ResponseStreamWithRequestID =
   AsyncIterable<OpenAI.Responses.ResponseStreamEvent> & {
     withResponse?: () => Promise<{
       data: AsyncIterable<OpenAI.Responses.ResponseStreamEvent>;
+      response?: Response;
       request_id: string | null;
     }>;
   };
+
+type ResponsePromiseWithRequestMetadata<T> = Promise<T> & {
+  withResponse?: () => Promise<{
+    data: T;
+    response?: Response;
+    request_id: string | null;
+  }>;
+};
+
+type ResponseEndpointMetadata = {
+  requestURL?: string;
+};
 
 function getOpenAIResponseRequestId(
   response: object | undefined,
@@ -2854,6 +1486,11 @@ async function* withAttachedResponseRequestId(
  * Model implementation that uses OpenAI's Responses API to generate responses.
  */
 export class OpenAIResponsesModel implements Model {
+  /**
+   * Responses prompts can select the model when no explicit override is supplied.
+   */
+  readonly supportsPromptModelSelection = true;
+
   protected readonly _client: OpenAI;
   protected readonly _model: string;
 
@@ -2864,6 +1501,22 @@ export class OpenAIResponsesModel implements Model {
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
     return getOpenAIRetryAdvice(args);
+  }
+
+  /**
+   * @internal
+   */
+  protected _isOfficialOpenAIEndpoint(
+    baseURL: string | URL | undefined,
+  ): boolean {
+    return isOfficialOpenAIEndpoint(baseURL, 'http');
+  }
+
+  /**
+   * @internal
+   */
+  protected _usesOfficialOpenAIEndpoint(): boolean {
+    return this._isOfficialOpenAIEndpoint(this._client.baseURL);
   }
 
   /**
@@ -2882,6 +1535,16 @@ export class OpenAIResponsesModel implements Model {
     response: OpenAI.Responses.Response,
   ): OpenAI.Responses.Response {
     return response;
+  }
+
+  /**
+   * @internal
+   */
+  protected _getUnsuccessfulResponseTerminalType(
+    response: OpenAI.Responses.Response | undefined,
+    eventType?: string,
+  ): string | undefined {
+    return getUnsuccessfulResponseTerminalType(response, eventType);
   }
 
   /**
@@ -2951,14 +1614,17 @@ export class OpenAIResponsesModel implements Model {
   protected async _fetchResponse(
     request: ModelRequest,
     stream: true,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<AsyncIterable<OpenAI.Responses.ResponseStreamEvent>>;
   protected async _fetchResponse(
     request: ModelRequest,
     stream: false,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<OpenAI.Responses.Response>;
   protected async _fetchResponse(
     request: ModelRequest,
     stream: boolean,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<
     | AsyncIterable<OpenAI.Responses.ResponseStreamEvent>
     | OpenAI.Responses.Response
@@ -2998,6 +1664,9 @@ export class OpenAIResponsesModel implements Model {
         .withResponse;
       if (typeof withResponse === 'function') {
         const streamedResponse = await withResponse.call(responsePromise);
+        if (endpointMetadata) {
+          endpointMetadata.requestURL = streamedResponse.response?.url;
+        }
         response = withAttachedResponseRequestId(
           streamedResponse.data,
           streamedResponse.request_id ?? undefined,
@@ -3007,7 +1676,16 @@ export class OpenAIResponsesModel implements Model {
           (await responsePromise) as AsyncIterable<OpenAI.Responses.ResponseStreamEvent>;
       }
     } else {
-      response = (await responsePromise) as OpenAI.Responses.Response;
+      const responseWithMetadata =
+        responsePromise as ResponsePromiseWithRequestMetadata<OpenAI.Responses.Response>;
+      const withResponse = responseWithMetadata.withResponse;
+      if (endpointMetadata && typeof withResponse === 'function') {
+        const receivedResponse = await withResponse.call(responsePromise);
+        endpointMetadata.requestURL = receivedResponse.response?.url;
+        response = receivedResponse.data;
+      } else {
+        response = (await responsePromise) as OpenAI.Responses.Response;
+      }
     }
 
     if (logger.dontLogModelData) {
@@ -3053,6 +1731,11 @@ export class OpenAIResponsesModel implements Model {
     assertSupportedToolChoice(toolChoice, toolChoiceValidationTools, {
       allowPromptSuppliedTools,
     });
+    assertValidProgrammaticToolCallingConfiguration(
+      toolChoice,
+      toolChoiceValidationTools,
+      { allowPromptSuppliedTools },
+    );
     const { text, ...restOfProviderData } = providerDataWithoutTransport;
 
     if (request.modelSettings.reasoning) {
@@ -3069,11 +1752,6 @@ export class OpenAIResponsesModel implements Model {
       mergedText = { ...request.modelSettings.text, ...text };
     }
     const responseFormat = getResponseFormat(request.outputType, mergedText);
-
-    let parallelToolCalls: boolean | undefined = undefined;
-    if (typeof request.modelSettings.parallelToolCalls === 'boolean') {
-      parallelToolCalls = request.modelSettings.parallelToolCalls;
-    }
 
     const shouldSendTools =
       tools.length > 0 ||
@@ -3108,7 +1786,6 @@ export class OpenAIResponsesModel implements Model {
       ...(!shouldOmitToolChoice
         ? { tool_choice: compatibleToolChoice as ToolChoiceOptions }
         : {}),
-      parallel_tool_calls: parallelToolCalls,
       stream,
       text: responseFormat,
       store: request.modelSettings.store,
@@ -3127,6 +1804,24 @@ export class OpenAIResponsesModel implements Model {
         ...requestData,
         ...transportOverrides.extraBody,
       };
+    }
+
+    const hasExplicitTools =
+      Array.isArray(requestData.tools) && requestData.tools.length > 0;
+    const promptMaySupplyTools =
+      Boolean(request.prompt) &&
+      requestData.tools === undefined &&
+      request.toolsExplicitlyProvided !== true;
+    if (
+      !Object.prototype.hasOwnProperty.call(
+        requestData,
+        'parallel_tool_calls',
+      ) &&
+      typeof request.modelSettings.parallelToolCalls === 'boolean' &&
+      (hasExplicitTools || promptMaySupplyTools)
+    ) {
+      (requestData as Record<string, unknown>).parallel_tool_calls =
+        request.modelSettings.parallelToolCalls;
     }
 
     requestData = {
@@ -3178,27 +1873,66 @@ export class OpenAIResponsesModel implements Model {
    * @returns A promise that resolves to the response from the model.
    */
   async getResponse(request: ModelRequest): Promise<ModelResponse> {
-    const response = await withResponseSpan(async (span) => {
-      const response = await this._fetchResponse(request, false);
+    const { response, rawUsage, preservedUsage } = await withResponseSpan(
+      async (span) => {
+        const redactedResponseIdEndpointWasTrusted =
+          request.tracing === 'enabled_without_data' &&
+          this._usesOfficialOpenAIEndpoint();
+        const endpointMetadata: ResponseEndpointMetadata | undefined =
+          request.tracing === 'enabled_without_data' ? {} : undefined;
+        const response = await this._fetchResponse(
+          request,
+          false,
+          endpointMetadata,
+        );
+        const rawUsage =
+          request.modelSettings.preserveRawUsage === true
+            ? snapshotRawUsage(response.usage)
+            : undefined;
+        const preservedUsage =
+          rawUsage !== undefined ? this._getResponseUsage(response) : undefined;
+        const terminalType =
+          this._getUnsuccessfulResponseTerminalType(response);
 
-      if (request.tracing) {
-        span.spanData.response_id = response.id;
-        span.spanData._input = request.input;
-        span.spanData._response = response;
-      }
+        if (request.tracing) {
+          if (
+            request.tracing === true ||
+            (redactedResponseIdEndpointWasTrusted &&
+              this._isOfficialOpenAIEndpoint(endpointMetadata?.requestURL) &&
+              this._usesOfficialOpenAIEndpoint())
+          ) {
+            span.spanData.response_id = response.id;
+          }
+          if (request.tracing === true || !terminalType) {
+            span.spanData._input = request.input;
+            span.spanData._response = response;
+          }
+        }
 
-      return response;
-    });
+        if (terminalType) {
+          throw createUnsuccessfulResponseError(
+            terminalType,
+            request,
+            preservedUsage ?? this._getResponseUsage(response),
+          );
+        }
+
+        return { response, rawUsage, preservedUsage };
+      },
+      undefined,
+      getModelTracingParent(request),
+    );
 
     const responseForSDKOutput = this._getResponseForSDKOutput(response);
     const output: ModelResponse = {
-      usage: this._getResponseUsage(response),
+      usage: preservedUsage ?? this._getResponseUsage(response),
       output: this._convertResponseOutputItems(
         responseForSDKOutput.output as Array<Record<string, any>>,
       ),
       responseId: response.id,
       requestId: getOpenAIResponseRequestId(response),
       providerData: response,
+      ...(rawUsage !== undefined ? { rawUsage } : {}),
     };
 
     return output;
@@ -3212,7 +1946,10 @@ export class OpenAIResponsesModel implements Model {
   async *getStreamedResponse(
     request: ModelRequest,
   ): AsyncIterable<ResponseStreamEvent> {
-    const span = request.tracing ? createResponseSpan() : undefined;
+    const span = request.tracing
+      ? createResponseSpan(undefined, getModelTracingParent(request))
+      : undefined;
+    let terminalError: UnsuccessfulResponseError | undefined;
     try {
       if (span) {
         span.start();
@@ -3221,7 +1958,16 @@ export class OpenAIResponsesModel implements Model {
           span.spanData._input = request.input;
         }
       }
-      const response = await this._fetchResponse(request, true);
+      const redactedResponseIdEndpointWasTrusted =
+        request.tracing === 'enabled_without_data' &&
+        this._usesOfficialOpenAIEndpoint();
+      const endpointMetadata: ResponseEndpointMetadata | undefined =
+        request.tracing === 'enabled_without_data' ? {} : undefined;
+      const response = await this._fetchResponse(
+        request,
+        true,
+        endpointMetadata,
+      );
 
       let finalResponse: OpenAI.Responses.Response | undefined;
       const outputItemsByIndex = new Map<number, Record<string, any>>();
@@ -3255,35 +2001,85 @@ export class OpenAIResponsesModel implements Model {
         } else if (isTerminalResponsesStreamEventType(eventType)) {
           const terminalEvent =
             event as OpenAI.Responses.ResponseStreamEvent & {
-              response: OpenAI.Responses.Response;
+              response?: OpenAI.Responses.Response;
             };
-          finalResponse = terminalEvent.response;
-          const { response, ...remainingEvent } = terminalEvent;
-          const {
-            output: _output,
-            usage: _usage,
-            id,
-            ...remainingResponse
-          } = response;
-          const responseForSDKOutput = this._getResponseForSDKOutput(response);
-          yield {
-            type: 'response_done',
-            response: {
-              id: id,
-              requestId: getOpenAIResponseRequestId(response),
-              output: this._convertResponseOutputItems(
-                responseForSDKOutput.output as Array<Record<string, any>>,
-              ),
-              usage: this._getStreamedResponseUsage(response),
-              providerData: remainingResponse,
-            },
-            providerData: remainingEvent,
-          };
+          const terminalResponse = terminalEvent.response;
+          const unsuccessfulTerminalType =
+            this._getUnsuccessfulResponseTerminalType(
+              terminalResponse,
+              eventType,
+            );
+          if (
+            span &&
+            terminalResponse &&
+            request.tracing === 'enabled_without_data' &&
+            redactedResponseIdEndpointWasTrusted &&
+            this._isOfficialOpenAIEndpoint(endpointMetadata?.requestURL) &&
+            this._usesOfficialOpenAIEndpoint()
+          ) {
+            span.spanData.response_id = terminalResponse.id;
+          }
+          if (unsuccessfulTerminalType) {
+            terminalError = createUnsuccessfulResponseError(
+              unsuccessfulTerminalType,
+              request,
+              terminalResponse
+                ? this._getResponseUsage(terminalResponse)
+                : undefined,
+            );
+            if (terminalResponse) {
+              finalResponse = terminalResponse;
+            }
+            if (span && terminalResponse) {
+              if (request.tracing === true) {
+                span.spanData.response_id = terminalResponse.id;
+                span.spanData._response = terminalResponse;
+              }
+            }
+            if (span?.error === null) {
+              span.setError({
+                message: terminalError.message,
+              });
+            }
+          } else if (terminalResponse) {
+            finalResponse = terminalResponse;
+            if (span && request.tracing === true) {
+              span.spanData.response_id = terminalResponse.id;
+              span.spanData._response = terminalResponse;
+            }
+            const { response: _response, ...remainingEvent } = terminalEvent;
+            const {
+              output: _output,
+              usage: _usage,
+              id,
+              ...remainingResponse
+            } = terminalResponse;
+            const responseForSDKOutput =
+              this._getResponseForSDKOutput(terminalResponse);
+            yield {
+              type: 'response_done',
+              response: {
+                id: id,
+                requestId: getOpenAIResponseRequestId(terminalResponse),
+                output: this._convertResponseOutputItems(
+                  responseForSDKOutput.output as Array<Record<string, any>>,
+                ),
+                usage: this._getStreamedResponseUsage(terminalResponse),
+                ...(request.modelSettings.preserveRawUsage === true
+                  ? { rawUsage: snapshotRawUsage(terminalResponse.usage) }
+                  : {}),
+                providerData: remainingResponse,
+              },
+              providerData: remainingEvent,
+            };
+          }
         } else if (eventType === 'response.output_text.delta') {
           const { delta, ...remainingEvent } = event as unknown as {
             delta: string;
+            item_id?: string;
             output_index?: number;
           } & Record<string, any>;
+          const itemId = remainingEvent.item_id;
           const outputItem =
             typeof remainingEvent.output_index === 'number'
               ? outputItemsByIndex.get(remainingEvent.output_index)
@@ -3297,6 +2093,7 @@ export class OpenAIResponsesModel implements Model {
             yield {
               type: 'output_text_delta',
               delta: delta,
+              ...(typeof itemId === 'string' ? { itemId } : {}),
               providerData: remainingEvent,
             };
           }
@@ -3311,26 +2108,34 @@ export class OpenAIResponsesModel implements Model {
             },
           };
         }
+        if (terminalError) {
+          throw terminalError;
+        }
       }
 
       if (request.tracing && span && finalResponse) {
-        span.spanData.response_id = finalResponse.id;
-        span.spanData._response = finalResponse;
+        if (request.tracing === true) {
+          span.spanData.response_id = finalResponse.id;
+        }
+        if (request.tracing === true || !terminalError) {
+          span.spanData._response = finalResponse;
+        }
       }
     } catch (error) {
-      if (span) {
+      const errorToThrow = terminalError ?? error;
+      if (span?.error === null) {
         span.setError({
           message: 'Error streaming response',
           data: {
             error: request.tracing
-              ? String(error)
-              : error instanceof Error
-                ? error.name
+              ? String(errorToThrow)
+              : errorToThrow instanceof Error
+                ? errorToThrow.name
                 : undefined,
           },
         });
       }
-      throw error;
+      throw errorToThrow;
     } finally {
       if (span) {
         span.end();
@@ -3381,6 +2186,24 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
     );
   }
 
+  /**
+   * @internal
+   */
+  protected override _isOfficialOpenAIEndpoint(
+    baseURL: string | URL | undefined,
+  ): boolean {
+    return isOfficialOpenAIEndpoint(baseURL, 'websocket');
+  }
+
+  /**
+   * @internal
+   */
+  protected override _usesOfficialOpenAIEndpoint(): boolean {
+    return this._isOfficialOpenAIEndpoint(
+      this.#websocketBaseURL ?? this._client.baseURL,
+    );
+  }
+
   override getRetryAdvice(
     args: ModelRetryAdviceRequest,
   ): ModelRetryAdvice | undefined {
@@ -3392,12 +2215,22 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       };
     }
 
-    if (isAmbiguousWebSocketReplayError(args.error)) {
+    if (isReplaySafeWebSocketError(args.error)) {
       return {
         suggested: false,
-        replaySafety: 'unsafe',
+        replaySafety: 'safe',
         reason: args.error instanceof Error ? args.error.message : undefined,
       };
+    }
+
+    if (isAmbiguousWebSocketReplayError(args.error)) {
+      return (
+        super.getRetryAdvice(args) ?? {
+          suggested: false,
+          replaySafety: 'unsafe',
+          reason: args.error instanceof Error ? args.error.message : undefined,
+        }
+      );
     }
 
     return super.getRetryAdvice(args);
@@ -3409,14 +2242,17 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
   protected async _fetchResponse(
     request: ModelRequest,
     stream: true,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<AsyncIterable<OpenAI.Responses.ResponseStreamEvent>>;
   protected async _fetchResponse(
     request: ModelRequest,
     stream: false,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<OpenAI.Responses.Response>;
   protected async _fetchResponse(
     request: ModelRequest,
     stream: boolean,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): Promise<
     | AsyncIterable<OpenAI.Responses.ResponseStreamEvent>
     | OpenAI.Responses.Response
@@ -3426,40 +2262,50 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
     const builtRequest = this._buildResponsesCreateRequest(request, true);
 
     if (stream) {
-      return this.#iterWebSocketResponseEvents(builtRequest);
+      return this.#iterWebSocketResponseEvents(builtRequest, endpointMetadata);
     }
 
-    let finalResponse: OpenAI.Responses.Response | undefined;
-    let receivedAnyEvent = false;
+    let receivedResponseEvent = false;
     try {
+      let finalResponse: OpenAI.Responses.Response | undefined;
       for await (const event of this.#iterWebSocketResponseEvents(
         builtRequest,
+        endpointMetadata,
       )) {
-        receivedAnyEvent = true;
+        receivedResponseEvent = true;
         const eventType = (event as { type?: string }).type;
         if (isTerminalResponsesStreamEventType(eventType)) {
-          finalResponse = (event as { response: OpenAI.Responses.Response })
-            .response;
+          const terminalResponse = (
+            event as { response?: OpenAI.Responses.Response }
+          ).response;
+          const unsuccessfulTerminalType =
+            this._getUnsuccessfulResponseTerminalType(
+              terminalResponse,
+              eventType,
+            );
+          if (unsuccessfulTerminalType && !terminalResponse) {
+            throw createUnsuccessfulResponseError(
+              unsuccessfulTerminalType,
+              request,
+            );
+          }
+          finalResponse = terminalResponse;
         }
       }
+
+      if (!finalResponse) {
+        throw new Error(
+          'Responses websocket stream ended without a terminal response event.',
+        );
+      }
+
+      return finalResponse;
     } catch (error) {
-      if (receivedAnyEvent && error instanceof Error) {
-        (
-          error as Error & {
-            unsafeToReplay?: boolean;
-          }
-        ).unsafeToReplay = true;
+      if (receivedResponseEvent) {
+        markUnsafeWebSocketReplayError(error, true);
       }
       throw error;
     }
-
-    if (!finalResponse) {
-      throw new Error(
-        'Responses websocket stream ended without a terminal response event.',
-      );
-    }
-
-    return finalResponse;
   }
 
   async close(): Promise<void> {
@@ -3468,22 +2314,27 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
 
   async *#iterWebSocketResponseEvents(
     builtRequest: BuiltResponsesCreateRequest,
+    endpointMetadata?: ResponseEndpointMetadata,
   ): AsyncIterable<OpenAI.Responses.ResponseStreamEvent> {
     const requestTimeoutDeadline =
       this.#createWebSocketRequestTimeoutDeadline();
-    const releaseLock = await this.#acquireWebSocketRequestLock(
-      builtRequest.signal,
-      requestTimeoutDeadline,
-    );
-
-    let receivedAnyEvent = false;
+    let releaseLock: (() => void) | undefined;
+    let replayMayBeUnsafe = false;
+    let receivedServerFrame = false;
     let sawTerminalResponseEvent = false;
     try {
+      releaseLock = await this.#acquireWebSocketRequestLock(
+        builtRequest.signal,
+        requestTimeoutDeadline,
+      );
       throwIfAborted(builtRequest.signal);
       const { frame, wsURL, headers } = await this.#prepareWebSocketRequest(
         builtRequest,
         requestTimeoutDeadline,
       );
+      if (endpointMetadata) {
+        endpointMetadata.requestURL = wsURL;
+      }
       throwIfAborted(builtRequest.signal);
       let connection = await this.#ensureWebSocketConnection(
         wsURL,
@@ -3504,24 +2355,34 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       const serializedFrame = JSON.stringify(frame);
       const sendSerializedFrame = async () => {
         try {
-          await activeConnection.send(serializedFrame);
-        } catch (error) {
-          if (!isWebSocketNotOpenError(error)) {
-            throw error;
-          }
+          try {
+            await activeConnection.send(serializedFrame);
+          } catch (error) {
+            if (!isWebSocketNotOpenError(error)) {
+              throw error;
+            }
 
-          setActiveConnection(
-            await this.#reconnectWebSocketConnection(
-              wsURL,
-              headers,
-              builtRequest.signal,
-              requestTimeoutDeadline,
-            ),
-          );
-          await activeConnection.send(serializedFrame);
+            setActiveConnection(
+              await this.#reconnectWebSocketConnection(
+                wsURL,
+                headers,
+                builtRequest.signal,
+                requestTimeoutDeadline,
+              ),
+            );
+            await activeConnection.send(serializedFrame);
+          }
+        } catch (error) {
+          if (isWebSocketNotOpenError(error)) {
+            markTransientNeverSentWebSocketError(error);
+          }
+          throw error;
         }
       };
       await sendSerializedFrame();
+      // Once response.create leaves the client, a timeout or disconnect can
+      // race with server acceptance even before the first response frame.
+      replayMayBeUnsafe = true;
 
       while (true) {
         const rawFrame = await this.#nextWebSocketFrame(
@@ -3530,12 +2391,12 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
           requestTimeoutDeadline,
         );
         if (rawFrame === null) {
-          if (!receivedAnyEvent && reusedConnectionForCurrentAttempt) {
+          if (!receivedServerFrame && reusedConnectionForCurrentAttempt) {
             // The request frame was already sent on a reused socket. If the
             // socket closes before the first response event arrives, the server
             // may still be processing the request, so replaying `response.create`
             // can duplicate model work and tool side effects.
-            receivedAnyEvent = true;
+            replayMayBeUnsafe = true;
             throw new Error(
               'Responses websocket connection closed after sending a request on a reused connection before any response events were received. The request may have been accepted, so the SDK will not automatically retry this websocket request.',
             );
@@ -3545,6 +2406,8 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
           );
         }
 
+        replayMayBeUnsafe = true;
+        receivedServerFrame = true;
         const payloadText = await webSocketFrameToText(rawFrame);
         const payload = JSON.parse(payloadText);
         const eventType =
@@ -3552,19 +2415,11 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
             ? payload.type
             : undefined;
 
-        if (eventType === 'error') {
-          receivedAnyEvent = true;
-          throw new Error(
-            `Responses websocket error: ${JSON.stringify(payload)}`,
-          );
-        }
-
         const event = payload as OpenAI.Responses.ResponseStreamEvent;
         const isTerminalResponseEvent =
           isTerminalResponsesStreamEventType(eventType);
         // Successful websocket responses do not currently expose a transport
         // request ID analogous to the HTTP x-request-id header.
-        receivedAnyEvent = true;
         if (isTerminalResponseEvent) {
           sawTerminalResponseEvent = true;
         }
@@ -3575,8 +2430,14 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
         }
       }
     } catch (error) {
+      if (!replayMayBeUnsafe) {
+        markReplaySafeWebSocketError(error);
+      }
+      if (replayMayBeUnsafe) {
+        markUnsafeWebSocketReplayError(error, receivedServerFrame);
+      }
       if (
-        !receivedAnyEvent &&
+        !replayMayBeUnsafe &&
         !(error instanceof OpenAI.APIUserAbortError) &&
         shouldWrapNoEventWebSocketError(error)
       ) {
@@ -3586,16 +2447,21 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
         if (error instanceof Error) {
           (wrappedError as Error & { cause?: unknown }).cause = error;
         }
+        markReplaySafeWebSocketError(wrappedError);
+        if (isNeverSentWebSocketError(error)) {
+          markTransientNeverSentWebSocketError(wrappedError);
+        }
         throw wrappedError;
       }
       throw error;
     } finally {
       const shouldDropConnection =
         !sawTerminalResponseEvent || !this.#reuseConnection;
-      const dropConnectionPromise = shouldDropConnection
-        ? this.#dropWebSocketConnection()
-        : undefined;
-      releaseLock();
+      const dropConnectionPromise =
+        releaseLock && shouldDropConnection
+          ? this.#dropWebSocketConnection()
+          : undefined;
+      releaseLock?.();
       await dropConnectionPromise;
     }
   }
@@ -3773,14 +2639,21 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       (configuredTimeoutMs) =>
         `Responses websocket connection timed out before opening after ${configuredTimeoutMs}ms.`,
     );
-    this.#wsConnection = await ResponsesWebSocketConnection.connect(
-      wsURL,
-      headers,
-      signal,
-      connectTimeout.timeoutMs,
-      connectTimeout.errorMessage,
-      this.#websocketOptions,
-    );
+    try {
+      this.#wsConnection = await ResponsesWebSocketConnection.connect(
+        wsURL,
+        headers,
+        signal,
+        connectTimeout.timeoutMs,
+        connectTimeout.errorMessage,
+        this.#websocketOptions,
+      );
+    } catch (error) {
+      if (isTransientConnectionSetupError(error)) {
+        markTransientNeverSentWebSocketError(error);
+      }
+      throw error;
+    }
     this.#wsConnectionIdentity = identity;
     return { connection: this.#wsConnection, reused: false };
   }
@@ -3876,6 +2749,9 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       return releaseLock;
     } catch (error) {
       releaseLock();
+      if (!(error instanceof OpenAI.APIUserAbortError)) {
+        markTransientNeverSentWebSocketError(error);
+      }
       throw error;
     }
   }

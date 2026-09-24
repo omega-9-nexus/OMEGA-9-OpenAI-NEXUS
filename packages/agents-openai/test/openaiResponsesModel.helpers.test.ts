@@ -6,8 +6,19 @@ import {
   getInputItems,
   convertToOutputItem,
 } from '../src/openaiResponsesModel';
+import {
+  getInputItems as converterGetInputItems,
+  convertToOutputItem as converterConvertToOutputItem,
+} from '../src/openaiResponsesConverter';
 import { UserError } from '@openai/agents-core';
 import logger from '../src/logger';
+
+describe('Responses item conversion exports', () => {
+  it('preserves helper identity through the model module', () => {
+    expect(getInputItems).toBe(converterGetInputItems);
+    expect(convertToOutputItem).toBe(converterConvertToOutputItem);
+  });
+});
 
 describe('getToolChoice', () => {
   it('returns default choices', () => {
@@ -29,6 +40,9 @@ describe('getToolChoice', () => {
     });
     expect(getToolChoice('shell')).toEqual({ type: 'shell' });
     expect(getToolChoice('apply_patch')).toEqual({ type: 'apply_patch' });
+    expect(getToolChoice('programmatic_tool_calling')).toEqual({
+      type: 'programmatic_tool_calling',
+    });
   });
 
   it('supports arbitrary function names', () => {
@@ -82,6 +96,41 @@ describe('getToolChoice', () => {
 });
 
 describe('convertTool', () => {
+  it('converts Programmatic Tool Calling tools and eligible metadata', () => {
+    const outputSchema = {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+      additionalProperties: false,
+    };
+    expect(
+      convertTool({
+        type: 'function',
+        name: 'lookup',
+        description: 'Lookup a value.',
+        parameters: { type: 'object' },
+        strict: true,
+        allowedCallers: ['programmatic'],
+        outputSchema,
+      } as any).tool,
+    ).toEqual({
+      type: 'function',
+      name: 'lookup',
+      description: 'Lookup a value.',
+      parameters: { type: 'object' },
+      strict: true,
+      allowed_callers: ['programmatic'],
+      output_schema: outputSchema,
+    });
+    expect(
+      convertTool({
+        type: 'hosted_tool',
+        name: 'programmatic_tool_calling',
+        providerData: { type: 'programmatic_tool_calling' },
+      } as any).tool,
+    ).toEqual({ type: 'programmatic_tool_calling' });
+  });
+
   it('converts function tools', () => {
     const t = convertTool({
       type: 'function',
@@ -590,6 +639,123 @@ describe('convertTool', () => {
 });
 
 describe('getInputItems', () => {
+  it('keeps SDK tool-search ownership out of provider input and output conversion', () => {
+    const raw = {
+      type: 'tool_search_output' as const,
+      id: 'search-output',
+      execution: 'server' as const,
+      status: 'completed',
+      tools: [],
+    };
+    const owned = { ...raw, toolSearchAgentName: 'Owner' };
+    expect(getInputItems([owned])).toEqual(getInputItems([raw]));
+    expect(owned.toolSearchAgentName).toBe('Owner');
+    expect(
+      convertToOutputItem(getInputItems([owned]) as any)[0],
+    ).not.toHaveProperty('toolSearchAgentName');
+  });
+
+  it('replays caller linkage on MCP approval requests and responses', () => {
+    expect(
+      getInputItems([
+        {
+          type: 'hosted_tool_call',
+          id: 'mcpr_1',
+          name: 'mcp_approval_request',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+          providerData: {
+            type: 'mcp_approval_request',
+            id: 'mcpr_1',
+            name: 'lookup',
+            arguments: '{}',
+            server_label: 'server',
+          },
+        },
+        {
+          type: 'hosted_tool_call',
+          name: 'mcp_approval_response',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+          providerData: {
+            type: 'mcp_approval_response',
+            approve: true,
+            approval_request_id: 'mcpr_1',
+          },
+        },
+      ] as any),
+    ).toMatchObject([
+      {
+        type: 'mcp_approval_request',
+        id: 'mcpr_1',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'mcp_approval_response',
+        approve: true,
+        approval_request_id: 'mcpr_1',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+    ]);
+  });
+
+  it('replays Programmatic Tool Calling items and caller linkage', () => {
+    expect(
+      getInputItems([
+        {
+          type: 'program',
+          id: 'prog_1',
+          callId: 'call_prog_1',
+          code: 'text("ok")',
+          fingerprint: 'fp_1',
+        },
+        {
+          type: 'function_call_result',
+          id: 'fc_out_1',
+          callId: 'call_1',
+          name: 'lookup',
+          status: 'completed',
+          output: 'ok',
+          caller: { type: 'program', callerId: 'call_prog_1' },
+        },
+        {
+          type: 'program_output',
+          id: 'prog_out_1',
+          callId: 'call_prog_1',
+          output: 'ok',
+          status: 'completed',
+          providerData: {
+            output: 'stale-output',
+            result: 'stale-result',
+            customField: 'kept',
+          },
+        },
+      ]),
+    ).toEqual([
+      {
+        type: 'program',
+        id: 'prog_1',
+        call_id: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+      },
+      {
+        type: 'function_call_output',
+        id: 'fc_out_1',
+        call_id: 'call_1',
+        output: 'ok',
+        status: 'completed',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        call_id: 'call_prog_1',
+        result: 'ok',
+        status: 'completed',
+        custom_field: 'kept',
+      },
+    ]);
+  });
+
   it('converts messages and tool calls/results', () => {
     const items = getInputItems([
       { role: 'user', content: 'hi', id: 'u1' },
@@ -641,6 +807,7 @@ describe('getInputItems', () => {
         type: 'shell_call_output',
         id: 'sh2',
         callId: 's1',
+        status: 'incomplete',
         output: [
           {
             stdout: 'hi',
@@ -692,6 +859,7 @@ describe('getInputItems', () => {
       type: 'shell_call_output',
       id: 'sh2',
       call_id: 's1',
+      status: 'incomplete',
       output: [
         {
           stdout: 'hi',
@@ -717,6 +885,51 @@ describe('getInputItems', () => {
       status: 'failed',
     });
     expect(items.some((entry) => entry.type === 'reasoning')).toBe(true);
+  });
+
+  it('serializes apply_patch update move destinations for Responses input', () => {
+    const [item, inPlaceItem] = getInputItems([
+      {
+        type: 'apply_patch_call',
+        id: 'ap-move',
+        callId: 'p-move',
+        status: 'completed',
+        operation: {
+          type: 'update_file',
+          path: 'old.txt',
+          diff: '@@\n-old\n+new\n',
+          moveTo: 'renamed/new.txt',
+        },
+      },
+      {
+        type: 'apply_patch_call',
+        id: 'ap-in-place',
+        callId: 'p-in-place',
+        status: 'completed',
+        operation: {
+          type: 'update_file',
+          path: 'keep.txt',
+          diff: '@@\n-old\n+new\n',
+        },
+      },
+    ] as any);
+
+    expect(item).toMatchObject({
+      type: 'apply_patch_call',
+      call_id: 'p-move',
+      operation: {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        move_to: 'renamed/new.txt',
+      },
+    });
+    expect((item as any).operation).not.toHaveProperty('moveTo');
+    expect((inPlaceItem as any).operation).toEqual({
+      type: 'update_file',
+      path: 'keep.txt',
+      diff: '@@\n-old\n+new\n',
+    });
   });
 
   it('preserves replay-only Responses fields when rebuilding input items', () => {
@@ -1026,7 +1239,7 @@ describe('getInputItems', () => {
     });
   });
 
-  it('preserves official tool search metadata when replaying tool search outputs', () => {
+  it('strips output-only created_by when replaying tool search outputs', () => {
     const items = getInputItems([
       {
         type: 'tool_search_output',
@@ -1048,7 +1261,33 @@ describe('getInputItems', () => {
       tools: [],
       call_id: 'call_ts_1',
       execution: 'client',
-      created_by: 'assistant',
+    });
+  });
+
+  it('strips output-only created_by after expanding provider data', () => {
+    const items = getInputItems([
+      {
+        type: 'function_call',
+        id: 'fc_created_by',
+        callId: 'call_created_by',
+        name: 'lookup',
+        arguments: '{}',
+        status: 'completed',
+        providerData: {
+          created_by: 'assistant',
+          retained: 'provider metadata',
+        },
+      },
+    ] as any);
+
+    expect(items[0]).toEqual({
+      type: 'function_call',
+      id: 'fc_created_by',
+      call_id: 'call_created_by',
+      name: 'lookup',
+      arguments: '{}',
+      status: 'completed',
+      retained: 'provider metadata',
     });
   });
 
@@ -1166,9 +1405,15 @@ describe('getInputItems', () => {
   });
 
   it('handles string and fallback outputs for function_call_result', () => {
+    const schemaJson = JSON.stringify({ type: 'text', text: 'ok' });
     const items = getInputItems([
       { type: 'function_call_result', callId: 'str', output: 'ok' },
       { type: 'function_call_result', callId: 'num', output: 42 },
+      {
+        type: 'function_call_result',
+        callId: 'schema',
+        output: { type: 'text', text: schemaJson },
+      },
     ] as any);
 
     expect(items[0]).toMatchObject({
@@ -1180,6 +1425,11 @@ describe('getInputItems', () => {
       type: 'function_call_output',
       call_id: 'num',
       output: '42',
+    });
+    expect(items[2]).toMatchObject({
+      type: 'function_call_output',
+      call_id: 'schema',
+      output: schemaJson,
     });
   });
 
@@ -1697,12 +1947,35 @@ describe('getInputItems', () => {
         type: 'hosted_tool_call',
         id: 'c',
         status: 'completed',
+        caller: { type: 'program', callerId: 'call_prog_1' },
         providerData: { type: 'code_interpreter', code: 'print()' },
       },
     ] as any);
     expect(ci[0]).toMatchObject({
       type: 'code_interpreter_call',
       code: 'print()',
+      caller: { type: 'program', caller_id: 'call_prog_1' },
+    });
+
+    const mcp = getInputItems([
+      {
+        type: 'hosted_tool_call',
+        id: 'mcp_1',
+        name: 'mcp_call',
+        status: 'completed',
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: {
+          type: 'mcp_call',
+          id: 'mcp_1',
+          name: 'lookup',
+          arguments: '{}',
+          server_label: 'server',
+        },
+      },
+    ] as any);
+    expect(mcp[0]).toMatchObject({
+      type: 'mcp_call',
+      caller: { type: 'program', caller_id: 'call_prog_1' },
     });
 
     const img = getInputItems([
@@ -2148,6 +2421,140 @@ describe('getInputItems', () => {
 });
 
 describe('convertToOutputItem', () => {
+  it('lifts hosted Programmatic Tool Calling caller linkage', () => {
+    expect(
+      convertToOutputItem([
+        {
+          type: 'code_interpreter_call',
+          id: 'ci_1',
+          code: 'print("ok")',
+          container_id: 'container_1',
+          outputs: [{ type: 'logs', logs: 'ok' }],
+          status: 'completed',
+          caller: { type: 'program', caller_id: 'call_prog_1' },
+        },
+      ] as any),
+    ).toEqual([
+      {
+        type: 'hosted_tool_call',
+        id: 'ci_1',
+        name: 'code_interpreter_call',
+        status: 'completed',
+        output: undefined,
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: {
+          type: 'code_interpreter_call',
+          id: 'ci_1',
+          code: 'print("ok")',
+          container_id: 'container_1',
+          outputs: [{ type: 'logs', logs: 'ok' }],
+        },
+      },
+    ]);
+  });
+
+  it('lifts hosted MCP caller linkage', () => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        name: 'lookup',
+        arguments: '{}',
+        server_label: 'server',
+        status: 'completed',
+        output: 'ok',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+    ] as any);
+
+    expect(output).toMatchObject({
+      type: 'hosted_tool_call',
+      id: 'mcp_1',
+      name: 'mcp_call',
+      caller: { type: 'program', callerId: 'call_prog_1' },
+    });
+    expect(output.providerData).not.toHaveProperty('caller');
+  });
+
+  it('preserves empty hosted MCP outputs', () => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        name: 'lookup',
+        arguments: '{}',
+        server_label: 'server',
+        status: 'completed',
+        output: '',
+      },
+    ] as any);
+
+    expect(output).toMatchObject({
+      type: 'hosted_tool_call',
+      id: 'mcp_1',
+      name: 'mcp_call',
+      output: '',
+    });
+    expect(output.providerData).not.toHaveProperty('output');
+  });
+
+  it('converts Programmatic Tool Calling items and caller linkage', () => {
+    const out = convertToOutputItem([
+      {
+        type: 'program',
+        id: 'prog_1',
+        call_id: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        call_id: 'call_1',
+        name: 'lookup',
+        arguments: '{}',
+        status: 'completed',
+        caller: { type: 'program', caller_id: 'call_prog_1' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        call_id: 'call_prog_1',
+        result: 'ok',
+        status: 'completed',
+      },
+    ] as any);
+
+    expect(out).toEqual([
+      {
+        type: 'program',
+        id: 'prog_1',
+        callId: 'call_prog_1',
+        code: 'text("ok")',
+        fingerprint: 'fp_1',
+        providerData: {},
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        callId: 'call_1',
+        name: 'lookup',
+        status: 'completed',
+        arguments: '{}',
+        caller: { type: 'program', callerId: 'call_prog_1' },
+        providerData: { id: 'fc_1', type: 'function_call' },
+      },
+      {
+        type: 'program_output',
+        id: 'prog_out_1',
+        callId: 'call_prog_1',
+        output: 'ok',
+        status: 'completed',
+        providerData: {},
+      },
+    ]);
+  });
+
   it('converts output items', () => {
     const out = convertToOutputItem([
       {
@@ -2632,6 +3039,7 @@ describe('convertToOutputItem', () => {
         type: 'shell_call_output',
         id: 'sh2',
         call_id: 's1',
+        status: 'incomplete',
         output: [
           {
             stdout: 'hi',
@@ -2664,6 +3072,7 @@ describe('convertToOutputItem', () => {
     expect(out[1]).toMatchObject({
       type: 'shell_call_output',
       callId: 's1',
+      status: 'incomplete',
       output: [
         {
           stdout: 'hi',
@@ -2684,4 +3093,141 @@ describe('convertToOutputItem', () => {
       output: 'conflict',
     });
   });
+
+  it('preserves apply_patch update move destinations from Responses output', () => {
+    const [output] = convertToOutputItem([
+      {
+        type: 'apply_patch_call',
+        id: 'ap-move',
+        call_id: 'p-move',
+        status: 'in_progress',
+        operation: {
+          type: 'update_file',
+          path: 'old.txt',
+          diff: '@@\n-old\n+new\n',
+          move_to: 'renamed/new.txt',
+        },
+      } as any,
+    ]);
+
+    expect(output).toMatchObject({
+      type: 'apply_patch_call',
+      callId: 'p-move',
+      operation: {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        moveTo: 'renamed/new.txt',
+      },
+    });
+  });
+
+  it.each([undefined, null])(
+    'keeps apply_patch updates in place when move_to is %s',
+    (moveTo) => {
+      const operation = {
+        type: 'update_file',
+        path: 'keep.txt',
+        diff: '@@\n-old\n+new\n',
+        ...(moveTo !== undefined ? { move_to: moveTo } : {}),
+      };
+      const [output] = convertToOutputItem([
+        {
+          type: 'apply_patch_call',
+          id: 'ap-in-place',
+          call_id: 'p-in-place',
+          status: 'in_progress',
+          operation,
+        } as any,
+      ]);
+
+      expect((output as any).operation).toEqual({
+        type: 'update_file',
+        path: 'keep.txt',
+        diff: '@@\n-old\n+new\n',
+      });
+    },
+  );
+
+  it.each([5, ''])(
+    'rejects malformed apply_patch move destinations: %j',
+    (moveTo) => {
+      expect(() =>
+        convertToOutputItem([
+          {
+            type: 'apply_patch_call',
+            id: 'ap-invalid-move',
+            call_id: 'p-invalid-move',
+            status: 'in_progress',
+            operation: {
+              type: 'update_file',
+              path: 'old.txt',
+              diff: '@@\n-old\n+new\n',
+              move_to: moveTo,
+            },
+          } as any,
+        ]),
+      ).toThrowError(
+        'apply_patch_call update_file move_to must be a non-empty string',
+      );
+    },
+  );
+
+  it.each([
+    [
+      'camelCase moveTo on update_file',
+      {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+        moveTo: 'unsupported.txt',
+      },
+      {
+        type: 'update_file',
+        path: 'old.txt',
+        diff: '@@\n-old\n+new\n',
+      },
+    ],
+    [
+      'move_to on create_file',
+      {
+        type: 'create_file',
+        path: 'created.txt',
+        diff: '+created\n',
+        move_to: 'unsupported.txt',
+      },
+      {
+        type: 'create_file',
+        path: 'created.txt',
+        diff: '+created\n',
+      },
+    ],
+    [
+      'move_to on delete_file',
+      {
+        type: 'delete_file',
+        path: 'deleted.txt',
+        move_to: 'unsupported.txt',
+      },
+      {
+        type: 'delete_file',
+        path: 'deleted.txt',
+      },
+    ],
+  ])(
+    'ignores unsupported apply_patch destinations: %s',
+    (_, operation, expected) => {
+      const [output] = convertToOutputItem([
+        {
+          type: 'apply_patch_call',
+          id: 'ap-unsupported-move',
+          call_id: 'p-unsupported-move',
+          status: 'in_progress',
+          operation,
+        } as any,
+      ]);
+
+      expect((output as any).operation).toEqual(expected);
+    },
+  );
 });

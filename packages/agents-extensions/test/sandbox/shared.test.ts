@@ -29,7 +29,7 @@ import {
   formatPtyExecUpdate,
   hydrateRemoteWorkspaceTar,
   manifestContainsLocalSource,
-  markPtyDone,
+  closePtyOutput,
   materializeEnvironment,
   materializeInlineManifest,
   materializeInlineManifestEntry,
@@ -40,6 +40,7 @@ import {
   openPtyWebSocket,
   parseExposedPortEndpoint,
   persistRemoteWorkspaceTar,
+  prepareManifestMounts,
   PtyProcessRegistry,
   RemoteSandboxEditor,
   assertConfiguredExposedPort,
@@ -47,12 +48,15 @@ import {
   encodeNativeSnapshotRef,
   deserializeRemoteSandboxSessionStateValues,
   getCachedExposedPortEndpoint,
+  rehydrateRemoteSandboxSessionStateValues,
   requireNativeSnapshotRef,
   recordResolvedExposedPortEndpoint,
   readRunAsRemoteFile,
+  resolveRemoteSandboxEffectivePath,
   resolveSandboxAbsolutePath,
   resolveSandboxRelativePath,
   resolveSandboxWorkdir,
+  runAsRemoteDirectoryExists,
   runAsRemotePathExists,
   sandboxUserShellCommand,
   serializeRemoteSandboxSessionState,
@@ -65,7 +69,7 @@ import {
   validateRemoteSandboxPath,
   validateRemoteSandboxPathForManifest,
   validateWorkspaceTarArchive,
-  watchPtyProcess,
+  watchPtyOutput,
   withSandboxSpan,
   writePtyStdin,
   writeRunAsRemoteText,
@@ -81,13 +85,23 @@ import {
 import {
   isRcloneCloudBucketMountEntry,
   mountRcloneCloudBucket,
+  rcloneArchiveArch,
+  rcloneInstallCommand,
   unmountRcloneMount,
 } from '../../src/sandbox/shared/inContainerMounts';
 import { makePaxRecord, makeTarArchive } from './tarFixture';
 import {
+  ONE_BY_ONE_GIF,
+  ONE_BY_ONE_JPEG,
+  ONE_BY_ONE_PNG,
+  ONE_BY_ONE_WEBP,
+} from './imageFixture';
+import {
+  EnvValueReference,
   Manifest,
   SandboxArchiveError,
   SandboxConfigurationError,
+  SandboxMountError,
   SandboxPathResolutionError,
   SandboxProviderError,
   SandboxSnapshotError,
@@ -98,6 +112,7 @@ import {
   localDir,
   localFile,
   mount,
+  registerEnvValueReference,
   type SandboxSessionState,
   type AzureBlobMount,
   type GCSMount,
@@ -288,6 +303,425 @@ describe('exposed port helpers', () => {
 });
 
 describe('remote sandbox path helpers', () => {
+  test.each([
+    ['x86_64', 'amd64'],
+    ['amd64', 'amd64'],
+    ['i386', '386'],
+    ['i686', '386'],
+    ['aarch64', 'arm64'],
+    ['arm64', 'arm64'],
+    ['armv7l', 'arm-v7'],
+    ['armv6l', 'arm-v6'],
+    ['armv5l', 'arm'],
+  ])('maps rclone architecture %s to %s', (machine, expected) => {
+    expect(rcloneArchiveArch(machine)).toBe(expected);
+  });
+
+  test('rejects unsupported rclone architectures', () => {
+    expect(rcloneArchiveArch('mips64')).toBeUndefined();
+  });
+
+  test('pins and verifies the rclone archive before atomic installation', () => {
+    const command = rcloneInstallCommand('amd64');
+
+    expect(command).toContain(
+      'https://downloads.rclone.org/v1.74.4/rclone-v1.74.4-linux-amd64.zip',
+    );
+    expect(command).toContain(
+      'fe435e0c36228e7c2f116a8701f01127bb1f694005fc11d1f27186c8bca4115d',
+    );
+    expect(command).toContain('sha256sum --check --strict -');
+    expect(command).toContain('mktemp /usr/local/bin/.rclone.XXXXXX');
+    expect(command).toContain('mv -f "$target_tmp" /usr/local/bin/rclone');
+    expect(command).not.toContain('https://rclone.org/install.sh');
+  });
+
+  test('reports rclone archive checksum failures', async () => {
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      mountStrategy: {
+        type: 'test_cloud_bucket',
+        pattern: {
+          type: 'rclone',
+          mode: 'nfs',
+          remoteName: 'logs',
+        },
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        pattern: {
+          type: 'rclone',
+          mode: 'nfs',
+          remoteName: 'logs',
+        },
+        installRcloneViaScript: true,
+        runCommand: async (command) => {
+          if (
+            command ===
+            'command -v rclone >/dev/null 2>&1 || test -x /usr/local/bin/rclone'
+          ) {
+            return { status: 1 };
+          }
+          if (command === 'uname -m') {
+            return { status: 0, stdout: 'x86_64\n' };
+          }
+          if (command.includes('sha256sum --check --strict -')) {
+            return {
+              status: 86,
+              stdout: 'MOUNT_SECRET_SENTINEL',
+              stderr: 'MOUNT_SECRET_SENTINEL',
+            };
+          }
+          return { status: 0 };
+        },
+        writeFile: recordMountWrite(new Map<string, string>()),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(SandboxMountError);
+    expect((caught as SandboxMountError).message).toContain(
+      'checksum verification failed',
+    );
+    expect((caught as SandboxMountError).details).toMatchObject({
+      provider: 'test',
+      package: 'rclone',
+      version: '1.74.4',
+      architecture: 'amd64',
+      status: 86,
+    });
+    expect(JSON.stringify(caught)).not.toContain('MOUNT_SECRET_SENTINEL');
+  });
+
+  test('redacts unsupported rclone architecture command output', async () => {
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      mountStrategy: { type: 'test_cloud_bucket' },
+    };
+
+    const error = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      installRcloneViaScript: true,
+      runCommand: async (command) => {
+        if (command.includes('command -v rclone')) {
+          return { status: 1 };
+        }
+        if (command === 'uname -m') {
+          return { status: 0, stdout: 'MOUNT_SECRET_SENTINEL' };
+        }
+        return { status: 0 };
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toBeInstanceOf(SandboxMountError);
+    expect((error as SandboxMountError).details).toMatchObject({
+      architecture: 'unsupported',
+      status: 0,
+    });
+    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
+  });
+
+  test('removes a credential config when writing it fails', async () => {
+    const commands: string[] = [];
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      accessKeyId: 'access-key',
+      secretAccessKey: 'secret-key',
+      mountStrategy: { type: 'test_cloud_bucket' },
+    };
+
+    await expect(
+      mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          return { status: 0, stdout: '' };
+        },
+        writeFile: async () => {
+          throw new Error('write failed');
+        },
+      }),
+    ).rejects.toThrow(/failed while trying to write rclone config/u);
+
+    expect(commands.at(-1)).toMatch(
+      /^rm -f -- '\/tmp\/openai-agents-test-.+\.conf'$/u,
+    );
+  });
+
+  test.each(['rejects', 'returns nonzero'] as const)(
+    'rejects a successful rclone mount when config cleanup %s',
+    async (cleanupFailure) => {
+      const commands: string[] = [];
+      const entry: S3Mount = {
+        type: 's3_mount',
+        bucket: 'agent-logs',
+        accessKeyId: 'access-key',
+        secretAccessKey: 'secret-key',
+        mountStrategy: { type: 'test_cloud_bucket' },
+      };
+
+      const error = await mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          if (
+            /^rm -f -- '\/tmp\/openai-agents-test-.+\.conf'$/u.test(command)
+          ) {
+            if (cleanupFailure === 'rejects') {
+              throw new Error('MOUNT_SECRET_SENTINEL');
+            }
+            return { status: 1, stderr: 'MOUNT_SECRET_SENTINEL' };
+          }
+          return { status: 0, stdout: '' };
+        },
+        writeFile: recordMountWrite(new Map<string, string>()),
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+
+      expect(error).toBeInstanceOf(SandboxMountError);
+      expect(String(error)).toContain('remove rclone config');
+      expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
+      expect(
+        commands.some(
+          (command) =>
+            command.includes("'rclone' 'mount'") ||
+            command.includes('rclone mount'),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  test('reports both rclone mount and credential cleanup failures safely', async () => {
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      accessKeyId: 'access-key',
+      secretAccessKey: 'secret-key',
+      mountStrategy: { type: 'test_cloud_bucket' },
+    };
+
+    const error = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      runCommand: async (command) => {
+        if (/^rm -f -- '\/tmp\/openai-agents-test-.+\.conf'$/u.test(command)) {
+          return { status: 1, stderr: 'CLEANUP_SECRET_SENTINEL' };
+        }
+        if (
+          command.includes("'rclone' 'mount'") ||
+          command.includes('rclone mount')
+        ) {
+          return { status: 1, stderr: 'MOUNT_SECRET_SENTINEL' };
+        }
+        return { status: 0, stdout: '' };
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toBeInstanceOf(SandboxMountError);
+    expect(String(error)).toContain(
+      'cloud bucket mount failed and credential cleanup could not complete',
+    );
+    expect((error as SandboxMountError).details).toMatchObject({
+      provider: 'test',
+      cleanupFailed: true,
+    });
+    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
+    expect(JSON.stringify(error)).not.toContain('CLEANUP_SECRET_SENTINEL');
+  });
+
+  test('rejects symlink-aliased mount credentials during remote preflight', async () => {
+    const manifest = new Manifest({
+      entries: {
+        'secret.conf': {
+          type: 'file',
+          content: '[custom]\npassword = serialized\n',
+        },
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          mountStrategy: {
+            type: 'daytona_cloud_bucket',
+            pattern: {
+              type: 'rclone',
+              remoteName: 'custom',
+              configFilePath: '/tmp/config',
+            },
+          },
+        },
+      },
+    }).withInContainerMountBroadCredentialExposureAcknowledged('data');
+
+    await expect(
+      prepareManifestMounts(manifest, async (path) => `/workspace/${path}`, {
+        credentialBoundaryManifest: manifest,
+        resolveCredentialPath: async () => '/workspace/secret.conf',
+      }),
+    ).rejects.toThrow(/resolve to a serialized manifest entry/u);
+  });
+
+  test('revalidates credential file paths before mount materialization', async () => {
+    const materializeMount = vi.fn();
+    let credentialPathResolutions = 0;
+    const manifest = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          mountStrategy: {
+            type: 'daytona_cloud_bucket',
+            pattern: {
+              type: 'rclone',
+              remoteName: 'custom',
+              configFilePath: '/run/rclone.conf',
+            },
+          },
+        },
+      },
+    }).withInContainerMountBroadCredentialExposureAcknowledged('data');
+
+    await expect(
+      materializeInlineManifest(
+        { mkdir: vi.fn(), writeFile: vi.fn() },
+        manifest,
+        'test',
+        async (path) => `/workspace/${path}`,
+        {
+          materializeMount,
+          resolveCredentialPath: async () =>
+            credentialPathResolutions++ === 0
+              ? '/run/rclone-a.conf'
+              : '/run/rclone-b.conf',
+        },
+      ),
+    ).rejects.toThrow(/mount authority changed after validation/u);
+
+    expect(credentialPathResolutions).toBe(2);
+    expect(materializeMount).not.toHaveBeenCalled();
+  });
+
+  test('revalidates credential file authority immediately before reading it', async () => {
+    const commands: string[] = [];
+    const writeFile = vi.fn();
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      mountStrategy: {
+        type: 'test_cloud_bucket',
+        pattern: {
+          type: 'rclone',
+          remoteName: 'custom',
+          configFilePath: '/run/rclone.conf',
+        },
+      },
+    };
+
+    await expect(
+      mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          return { status: 0, stdout: '' };
+        },
+        writeFile,
+        revalidateMountAuthority: async () => {
+          throw new SandboxMountError(
+            'Sandbox mount authority changed after validation.',
+          );
+        },
+      }),
+    ).rejects.toThrow(/mount authority changed after validation/u);
+
+    expect(commands).not.toContain("cat -- '/run/rclone.conf'");
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  test('revalidates mount authority immediately before writing rclone credentials', async () => {
+    const commands: string[] = [];
+    const writeFile = vi.fn();
+    let revalidationCount = 0;
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      accessKeyId: 'access-key',
+      secretAccessKey: 'secret-key',
+      mountStrategy: { type: 'test_cloud_bucket' },
+    };
+
+    await expect(
+      mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          return { status: 0, stdout: '' };
+        },
+        writeFile,
+        revalidateMountAuthority: async () => {
+          revalidationCount += 1;
+          if (revalidationCount === 2) {
+            throw new SandboxMountError(
+              'Sandbox mount authority changed after validation.',
+            );
+          }
+        },
+      }),
+    ).rejects.toThrow(/mount authority changed after validation/u);
+
+    expect(revalidationCount).toBe(2);
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(
+      commands.some(
+        (command) =>
+          command.includes("'rclone' 'mount'") ||
+          command.includes('rclone mount'),
+      ),
+    ).toBe(false);
+  });
+
   test('mounts Box entries through the shared rclone helper', async () => {
     const commands: string[] = [];
     const writes = new Map<string, string>();
@@ -460,27 +894,65 @@ describe('remote sandbox path helpers', () => {
       }),
     ).rejects.toThrow(/remoteName to contain only/);
 
-    await expect(
-      mountRcloneCloudBucket({
-        providerName: 'TestSandboxClient',
-        providerId: 'test',
-        strategyType: 'test_cloud_bucket',
-        entry,
-        mountPath: '/workspace/logs',
-        pattern: {
-          type: 'rclone',
-          remoteName: 'logs',
-          configFilePath: '/workspace/rclone.conf',
-        },
-        runCommand: async (command) => {
-          if (command === "cat -- '/workspace/rclone.conf'") {
-            return { status: 1, stderr: 'permission denied' };
-          }
-          return { status: 0, stdout: '' };
-        },
-        writeFile: recordMountWrite(new Map<string, string>()),
-      }),
-    ).rejects.toThrow(/failed to read rclone config file/);
+    const configReadError = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      pattern: {
+        type: 'rclone',
+        remoteName: 'logs',
+        configFilePath: '/workspace/rclone.conf',
+      },
+      runCommand: async (command) => {
+        if (command === "cat -- '/workspace/rclone.conf'") {
+          return { status: 1, stderr: 'MOUNT_SECRET_SENTINEL' };
+        }
+        return { status: 0, stdout: '' };
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(configReadError).toBeInstanceOf(SandboxMountError);
+    expect(String(configReadError)).toMatch(
+      /failed to read rclone config file/u,
+    );
+    expect((configReadError as SandboxMountError).details).toMatchObject({
+      status: 1,
+    });
+    expect(JSON.stringify(configReadError)).not.toContain(
+      'MOUNT_SECRET_SENTINEL',
+    );
+    expect(JSON.stringify(configReadError)).not.toContain(
+      '/workspace/rclone.conf',
+    );
+
+    const thrownCommandError = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      pattern: { type: 'rclone', remoteName: 'logs' },
+      runCommand: async () => {
+        throw new Error('MOUNT_SECRET_SENTINEL');
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(thrownCommandError).toBeInstanceOf(SandboxMountError);
+    expect((thrownCommandError as SandboxMountError).details).toMatchObject({
+      provider: 'test',
+      operation: 'check /dev/fuse',
+    });
+    expect(JSON.stringify(thrownCommandError)).not.toContain(
+      'MOUNT_SECRET_SENTINEL',
+    );
 
     await expect(
       mountRcloneCloudBucket({
@@ -538,6 +1010,9 @@ describe('remote sandbox path helpers', () => {
       providerName: 'TestSandboxClient',
       providerId: 'test',
       mountPath: '/workspace/data',
+      handle: {
+        nfsPidPath: '/tmp/openai-agents-test-logs.nfs.pid',
+      },
       runCommand: async (command) => {
         commands.push(command);
         return { status: 0 };
@@ -546,14 +1021,67 @@ describe('remote sandbox path helpers', () => {
 
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain('openai_agents_kill_pidfile()');
-    expect(commands[0]).toContain("''|0|*[!0-9]*) return 0");
+    expect(commands[0]).toContain('require_termination=$1');
     expect(commands[0]).toContain(
       "cmdline=$(tr '\\000' ' ' < \"/proc/$pid/cmdline\"",
     );
     expect(commands[0]).toContain(
-      "openai_agents_kill_pidfile $pidfile 'rclone' 'serve' 'nfs'",
+      "openai_agents_kill_pidfile 1 '/tmp/openai-agents-test-logs.nfs.pid' 'rclone' 'serve' 'nfs'",
     );
+    expect(commands[0]).not.toContain('*.nfs.pid');
+    expect(commands[0]).toContain('helper_status=$?');
     expect(commands[0]).not.toContain('kill "$(cat "$pidfile")"');
+  });
+
+  test('preserves an unsuccessful rclone unmount status after pid cleanup', async () => {
+    let command = '';
+
+    await expect(
+      unmountRcloneMount({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        mountPath: '/workspace/data',
+        runCommand: async (receivedCommand) => {
+          command = receivedCommand;
+          return { status: 32, stderr: 'target is busy' };
+        },
+      }),
+    ).rejects.toThrow(/failed while trying to unmount cloud bucket/u);
+
+    expect(command).toContain('unmount_status=$?');
+    expect(command).toContain('helper_status=0');
+    expect(command).toContain(
+      '[ "$unmount_status" -eq 0 ] && [ "$helper_status" -eq 0 ]',
+    );
+    expect(command).not.toContain(
+      "umount -l '/workspace/data' >/dev/null 2>&1 || true",
+    );
+  });
+
+  test('rejects rclone replacement cleanup when its tracked NFS helper is not terminated', async () => {
+    let command = '';
+
+    await expect(
+      unmountRcloneMount({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        mountPath: '/workspace/data',
+        handle: {
+          nfsPidPath: '/tmp/openai-agents-test-logs.nfs.pid',
+        },
+        runCommand: async (receivedCommand) => {
+          command = receivedCommand;
+          return { status: 1 };
+        },
+      }),
+    ).rejects.toThrow(/failed while trying to unmount cloud bucket/u);
+
+    expect(command).toContain(
+      "openai_agents_kill_pidfile 1 '/tmp/openai-agents-test-logs.nfs.pid'",
+    );
+    expect(command).toContain('return 1');
+    expect(command).toContain('sleep 0.1');
+    expect(command).toContain('helper_status=$?');
   });
 
   test('passes S3 provider through the shared rclone helper', async () => {
@@ -593,7 +1121,7 @@ describe('remote sandbox path helpers', () => {
     expect(configText).toContain('provider = Minio');
   });
 
-  test('falls back to S3 env auth for partial credentials in the shared rclone helper', async () => {
+  test('rejects partial S3 credentials before shared rclone side effects', async () => {
     const commands: string[] = [];
     const writes = new Map<string, string>();
     const entry: S3Mount = {
@@ -609,28 +1137,26 @@ describe('remote sandbox path helpers', () => {
       },
     };
 
-    await mountRcloneCloudBucket({
-      providerName: 'TestSandboxClient',
-      providerId: 'test',
-      strategyType: 'test_cloud_bucket',
-      entry,
-      mountPath: '/workspace/logs',
-      runCommand: async (command) => {
-        commands.push(command);
-        if (command === 'id -u; id -g') {
-          return { status: 0, stdout: '1000\n1000\n' };
-        }
-        return { status: 0, stdout: '' };
-      },
-      writeFile: recordMountWrite(writes),
-    });
+    await expect(
+      mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          return { status: 0, stdout: '' };
+        },
+        writeFile: recordMountWrite(writes),
+      }),
+    ).rejects.toThrow(/both accessKeyId and secretAccessKey/u);
 
-    const configText = onlyMountWrite(writes);
-    expect(configText).toContain('env_auth = true');
-    expect(configText).not.toContain('access_key_id = access-key');
+    expect(commands).toEqual([]);
+    expect(writes.size).toBe(0);
   });
 
-  test('falls back to native GCS rclone config for partial HMAC credentials in the shared helper', async () => {
+  test('rejects partial GCS HMAC credentials before shared rclone side effects', async () => {
     const commands: string[] = [];
     const writes = new Map<string, string>();
     const entry: GCSMount = {
@@ -646,26 +1172,68 @@ describe('remote sandbox path helpers', () => {
       },
     };
 
-    await mountRcloneCloudBucket({
-      providerName: 'TestSandboxClient',
-      providerId: 'test',
-      strategyType: 'test_cloud_bucket',
-      entry,
-      mountPath: '/workspace/logs',
-      runCommand: async (command) => {
-        commands.push(command);
-        if (command === 'id -u; id -g') {
-          return { status: 0, stdout: '1000\n1000\n' };
-        }
-        return { status: 0, stdout: '' };
-      },
-      writeFile: recordMountWrite(writes),
-    });
+    await expect(
+      mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        runCommand: async (command) => {
+          commands.push(command);
+          return { status: 0, stdout: '' };
+        },
+        writeFile: recordMountWrite(writes),
+      }),
+    ).rejects.toThrow(/both accessId and secretAccessKey/u);
 
-    const configText = onlyMountWrite(writes);
-    expect(configText).toContain('type = google cloud storage');
-    expect(configText).toContain('env_auth = true');
-    expect(configText).not.toContain('access_key_id = gcs-access-id');
+    expect(commands).toEqual([]);
+    expect(writes.size).toBe(0);
+  });
+
+  test('enables ambient credential providers only after trusted opt-in', async () => {
+    const entries: Array<S3Mount | GCSMount | AzureBlobMount> = [
+      {
+        type: 's3_mount',
+        bucket: 'agent-logs',
+        mountStrategy: { type: 'test_cloud_bucket' },
+      },
+      {
+        type: 'gcs_mount',
+        bucket: 'agent-logs',
+        mountStrategy: { type: 'test_cloud_bucket' },
+      },
+      {
+        type: 'azure_blob_mount',
+        account: 'account-name',
+        container: 'agent-logs',
+        mountStrategy: { type: 'test_cloud_bucket' },
+      },
+    ];
+
+    for (const entry of entries) {
+      const writes = new Map<string, string>();
+      await mountRcloneCloudBucket({
+        providerName: 'TestSandboxClient',
+        providerId: 'test',
+        strategyType: 'test_cloud_bucket',
+        entry,
+        mountPath: '/workspace/logs',
+        allowAmbientCredentials: true,
+        runCommand: async (command) =>
+          command === 'id -u; id -g'
+            ? { status: 0, stdout: '1000\n1000\n' }
+            : { status: 0, stdout: '' },
+        writeFile: recordMountWrite(writes),
+      });
+      const configText = onlyMountWrite(writes);
+      if (entry.type === 'azure_blob_mount') {
+        expect(configText).toContain('use_msi = true');
+      } else {
+        expect(configText).toContain('env_auth = true');
+      }
+      expect(configText).not.toContain('anonymous = true');
+    }
   });
 
   test('rejects shared R2 rclone mounts without accountId even with customDomain', async () => {
@@ -732,6 +1300,8 @@ describe('remote sandbox path helpers', () => {
     expect(configText).toContain('type = azureblob');
     expect(configText).toContain('account = account-name');
     expect(configText).toContain('endpoint = https://blob.alias.example.test');
+    expect(configText).toContain('use_msi = false');
+    expect(configText).toContain('env_auth = false');
   });
 
   test('validates rclone NFS pidfiles during failed mount cleanup', async () => {
@@ -749,30 +1319,43 @@ describe('remote sandbox path helpers', () => {
       },
     };
 
-    await expect(
-      mountRcloneCloudBucket({
-        providerName: 'TestSandboxClient',
-        providerId: 'test',
-        strategyType: 'test_cloud_bucket',
-        entry,
-        mountPath: '/workspace/logs',
-        pattern: {
-          type: 'rclone',
-          mode: 'nfs',
-          remote: 'logs',
-        },
-        runCommand: async (command) => {
-          commands.push(command);
-          if (command.includes('mount -v -t nfs')) {
-            return { status: 1, stderr: 'mount failed' };
-          }
+    const error = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      pattern: {
+        type: 'rclone',
+        mode: 'nfs',
+        remote: 'logs',
+      },
+      runCommand: async (command) => {
+        commands.push(command);
+        if (
+          command ===
+          'command -v rclone >/dev/null 2>&1 || test -x /usr/local/bin/rclone'
+        ) {
           return { status: 0, stdout: '' };
-        },
-        writeFile: recordMountWrite(new Map<string, string>()),
-      }),
-    ).rejects.toThrow(
+        }
+        if (command === 'command -v rclone >/dev/null 2>&1') {
+          return { status: 1, stdout: '' };
+        }
+        if (command.includes('mount -v -t nfs')) {
+          return { status: 1, stderr: 'MOUNT_SECRET_SENTINEL' };
+        }
+        return { status: 0, stdout: '' };
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).toContain(
       'TestSandboxClient cloud bucket mount failed while trying to mount rclone nfs client.',
     );
+    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
 
     const cleanupCommand = commands.find(
       (command) =>
@@ -781,9 +1364,90 @@ describe('remote sandbox path helpers', () => {
     );
     expect(cleanupCommand).toContain('openai_agents_kill_pidfile()');
     expect(cleanupCommand).toContain(
-      "openai_agents_kill_pidfile '/tmp/openai-agents-test-logs.nfs.pid' 'rclone' 'serve' 'nfs'",
+      "openai_agents_kill_pidfile 1 '/tmp/openai-agents-test-logs.nfs.pid' 'rclone' 'serve' 'nfs'",
     );
+    expect(cleanupCommand).toContain('[ "$helper_status" -eq 0 ] && rm -f --');
     expect(cleanupCommand).not.toContain('kill "$(cat');
+    expect(commands).toContain(
+      "'/usr/local/bin/rclone' 'serve' 'nfs' '--help' >/dev/null 2>&1",
+    );
+    expect(
+      commands.some((command) =>
+        command.includes("('/usr/local/bin/rclone' 'serve' 'nfs'"),
+      ),
+    ).toBe(true);
+  });
+
+  test('surfaces failed rclone NFS helper termination without leaking output', async () => {
+    const commands: string[] = [];
+    const entry: S3Mount = {
+      type: 's3_mount',
+      bucket: 'agent-logs',
+      accessKeyId: 'access-key',
+      secretAccessKey: 'secret-key',
+      mountStrategy: {
+        type: 'test_cloud_bucket',
+        pattern: {
+          type: 'rclone',
+          mode: 'nfs',
+          remote: 'logs',
+        },
+      },
+    };
+
+    const error = await mountRcloneCloudBucket({
+      providerName: 'TestSandboxClient',
+      providerId: 'test',
+      strategyType: 'test_cloud_bucket',
+      entry,
+      mountPath: '/workspace/logs',
+      pattern: {
+        type: 'rclone',
+        mode: 'nfs',
+        remote: 'logs',
+      },
+      runCommand: async (command) => {
+        commands.push(command);
+        if (
+          command ===
+          'command -v rclone >/dev/null 2>&1 || test -x /usr/local/bin/rclone'
+        ) {
+          return { status: 0, stdout: '' };
+        }
+        if (command === 'command -v rclone >/dev/null 2>&1') {
+          return { status: 1, stdout: '' };
+        }
+        if (command.includes('mount -v -t nfs')) {
+          return { status: 1, stderr: 'MOUNT_SECRET_SENTINEL' };
+        }
+        if (command.includes('openai_agents_kill_pidfile 1')) {
+          return { status: 1, stderr: 'CLEANUP_SECRET_SENTINEL' };
+        }
+        return { status: 0, stdout: '' };
+      },
+      writeFile: recordMountWrite(new Map<string, string>()),
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toBeInstanceOf(SandboxMountError);
+    expect(String(error)).toContain(
+      'cloud bucket mount failed and credential cleanup could not complete',
+    );
+    expect((error as SandboxMountError).details).toMatchObject({
+      provider: 'test',
+      cleanupFailed: true,
+    });
+    expect(JSON.stringify(error)).not.toContain('MOUNT_SECRET_SENTINEL');
+    expect(JSON.stringify(error)).not.toContain('CLEANUP_SECRET_SENTINEL');
+    const cleanupCommand = commands.find((command) =>
+      command.includes('openai_agents_kill_pidfile 1'),
+    );
+    expect(cleanupCommand).toContain('[ "$helper_status" -eq 0 ] && rm -f --');
+    expect(commands).not.toContain(
+      "rm -f -- '/tmp/openai-agents-test-logs.conf'",
+    );
   });
 
   test('accept in-root absolute workspace paths', () => {
@@ -1139,6 +1803,73 @@ describe('remote sandbox path helpers', () => {
       FEATURE_FLAG: 'enabled',
       KEEP: 'manifest',
     });
+  });
+
+  test('round-trips remote environment references without resolved secrets', async () => {
+    let currentSecret = 'activity-secret';
+    class RemoteSecretReference extends EnvValueReference {
+      static readonly type = 'test.remote_secret_reference';
+
+      constructor(readonly key: string) {
+        super();
+      }
+
+      serialize(): Record<string, unknown> {
+        return { key: this.key };
+      }
+
+      async resolve(): Promise<string> {
+        return `${currentSecret}:${this.key}`;
+      }
+    }
+    const unregister = registerEnvValueReference(
+      RemoteSecretReference,
+      (payload) => {
+        if (typeof payload.key !== 'string') {
+          throw new TypeError('Remote secret reference key must be a string.');
+        }
+        return new RemoteSecretReference(payload.key);
+      },
+    );
+    try {
+      const manifest = new Manifest({
+        environment: {
+          TOKEN: new RemoteSecretReference('openai-key'),
+        },
+      });
+      const serialized = serializeRemoteSandboxSessionState({
+        manifest,
+        environment: {
+          TOKEN: 'activity-secret:openai-key',
+          PROVIDER_VALUE: 'persisted',
+        },
+      });
+      const serializedJson = JSON.stringify(serialized);
+
+      expect(serializedJson).not.toContain('activity-secret');
+      expect(serialized.manifest).toMatchObject({
+        environment: {
+          TOKEN: {
+            type: RemoteSecretReference.type,
+            key: 'openai-key',
+          },
+        },
+      });
+
+      currentSecret = 'worker-secret';
+      const restored = await rehydrateRemoteSandboxSessionStateValues(
+        JSON.parse(serializedJson),
+      );
+      expect(restored.manifest.environment.TOKEN).toBeInstanceOf(
+        RemoteSecretReference,
+      );
+      expect(restored.environment).toEqual({
+        TOKEN: 'worker-secret:openai-key',
+        PROVIDER_VALUE: 'persisted',
+      });
+    } finally {
+      unregister();
+    }
   });
 
   test('materializes and merges environment values', async () => {
@@ -1546,6 +2277,27 @@ describe('remote sandbox path helpers', () => {
     expect(files.has('renamed/new.txt')).toBe(false);
   });
 
+  test('does not treat unreadable editor fallback reads as missing files', async () => {
+    const denied = Object.assign(new Error('Permission denied'), {
+      code: 'EACCES',
+    });
+    const editor = new RemoteSandboxEditor({
+      readText: async () => {
+        throw denied;
+      },
+      writeText: vi.fn(),
+      deletePath: vi.fn(),
+    });
+
+    await expect(
+      editor.createFile({
+        type: 'create_file',
+        path: '/workspace/blocked',
+        diff: '+hello',
+      }),
+    ).rejects.toBe(denied);
+  });
+
   test('prepares runAs remote writes with privileged ownership commands', async () => {
     const commands: Array<{
       command: string;
@@ -1632,6 +2384,13 @@ describe('remote sandbox path helpers', () => {
     await expect(
       runAsRemotePathExists('/workspace/missing', 'sandbox-user', runCommand),
     ).resolves.toBe(false);
+    await expect(
+      runAsRemoteDirectoryExists(
+        '/workspace/exists',
+        'sandbox-user',
+        runCommand,
+      ),
+    ).resolves.toBe(true);
 
     expect(commands).toEqual([
       {
@@ -1646,6 +2405,61 @@ describe('remote sandbox path helpers', () => {
         command: "test -e '/workspace/missing'",
         options: { runAs: 'sandbox-user' },
       },
+      {
+        command: expect.stringContaining('OPENAI_AGENTS_READ_PATH_PROBE_V1'),
+        options: { runAs: 'sandbox-user' },
+      },
+      {
+        command: "test -e '/workspace/exists'",
+        options: { runAs: 'sandbox-user' },
+      },
+      {
+        command: "test -d '/workspace/exists' && test -x '/workspace/exists'",
+        options: { runAs: 'sandbox-user' },
+      },
+    ]);
+  });
+
+  test.each([
+    { status: 1, stderr: 'Permission denied' },
+    { status: 2, stderr: 'Input/output error' },
+  ])('preserves failed runAs path probes: %j', async (result) => {
+    await expect(
+      runAsRemotePathExists(
+        '/workspace/blocked',
+        'sandbox-user',
+        async () => result,
+        { providerName: 'FakeSandboxClient', providerId: 'fake' },
+      ),
+    ).rejects.toMatchObject({
+      code: 'provider_error',
+      details: {
+        provider: 'fake',
+        path: '/workspace/blocked',
+        status: result.status,
+      },
+    });
+  });
+
+  test('checks directory searchability under the requested runAs identity', async () => {
+    const runCommand = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 0 })
+      .mockResolvedValueOnce({ status: 1 });
+
+    await expect(
+      runAsRemoteDirectoryExists(
+        '/workspace/blocked',
+        'sandbox-user',
+        runCommand,
+      ),
+    ).resolves.toBe(false);
+    expect(runCommand.mock.calls).toEqual([
+      ["test -e '/workspace/blocked'", { runAs: 'sandbox-user' }],
+      [
+        "test -d '/workspace/blocked' && test -x '/workspace/blocked'",
+        { runAs: 'sandbox-user' },
+      ],
     ]);
   });
 
@@ -1711,18 +2525,22 @@ describe('remote sandbox path helpers', () => {
       options: { runAs: 'sandbox-user' },
     });
     expect(commands[1]).toEqual({
+      command: expect.stringContaining('OPENAI_AGENTS_READ_PATH_PROBE_V1'),
+      options: { runAs: 'sandbox-user' },
+    });
+    expect(commands[2]).toEqual({
       command: "mkdir -p -- '/workspace/src'",
       options: { runAs: 'sandbox-user' },
     });
-    expect(commands[2]).toMatchObject({
+    expect(commands[3]).toMatchObject({
       command: expect.stringContaining("chown 'sandbox-user':'sandbox-user'"),
       options: { runAs: 'root' },
     });
-    expect(commands[3]).toMatchObject({
+    expect(commands[4]).toMatchObject({
       command: expect.stringContaining("cat -- '/tmp/openai-agents-"),
       options: { runAs: 'sandbox-user' },
     });
-    expect(commands[4]).toMatchObject({
+    expect(commands[5]).toMatchObject({
       command: expect.stringContaining("rm -f -- '/tmp/openai-agents-"),
       options: { runAs: 'root' },
     });
@@ -1778,7 +2596,9 @@ describe('remote sandbox path helpers', () => {
     await writeFile(join(outside, 'secret.txt'), 'secret\n');
     await symlink(outside, join(root, 'escape'));
 
+    const validationCommands: string[] = [];
     const runCommand = async (command: string) => {
+      validationCommands.push(command);
       try {
         const { stdout, stderr } = await execFileAsync('/bin/sh', [
           '-lc',
@@ -1828,7 +2648,47 @@ describe('remote sandbox path helpers', () => {
         runCommand,
       }),
     ).resolves.toBe('/src/app.ts');
+    expect(validationCommands).not.toHaveLength(0);
+    expect(validationCommands).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('PATH=/usr/bin:/bin\nHOME=/root'),
+        expect.stringContaining(
+          'unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT\nexport PATH HOME',
+        ),
+      ]),
+    );
   }, 15_000);
+
+  test('uses an absolute trusted binary for credential path resolution', async () => {
+    const runCommand = vi.fn(async () => ({
+      status: 0,
+      stdout: '/var/run/secrets/aws/token\n',
+    }));
+
+    await expect(
+      resolveRemoteSandboxEffectivePath({
+        path: '/var/run/secrets/aws/token',
+        runCommand,
+      }),
+    ).resolves.toBe('/var/run/secrets/aws/token');
+
+    expect(runCommand).toHaveBeenCalledOnce();
+    expect(runCommand).toHaveBeenCalledWith(
+      "PATH=/usr/bin:/bin HOME=/root LD_PRELOAD= LD_LIBRARY_PATH= LD_AUDIT= /usr/bin/realpath -m -- '/var/run/secrets/aws/token'",
+    );
+  });
+
+  test('rejects extra output from credential path resolution', async () => {
+    await expect(
+      resolveRemoteSandboxEffectivePath({
+        path: '/var/run/secrets/aws/token',
+        runCommand: async () => ({
+          status: 0,
+          stdout: '/var/run/secrets/aws/token\n/tmp/untrusted-override\n',
+        }),
+      }),
+    ).rejects.toThrow(/failed effective-path resolution/u);
+  });
 
   test('rejects remote path validators that do not return absolute paths', async () => {
     await expect(
@@ -1942,7 +2802,7 @@ describe('remote sandbox path helpers', () => {
       {
         name: 'global-pax',
         type: 'g',
-        content: makePaxRecord('path', 'workspace/not-used.txt'),
+        content: makePaxRecord('comment', 'harmless metadata'),
       },
       {
         name: 'long-name',
@@ -1979,6 +2839,67 @@ describe('remote sandbox path helpers', () => {
     ).toThrow(/symlink member not allowed: workspace\/keep\/link/);
   });
 
+  test.each([
+    ['safe/file.txt', 'safe/file.txt'],
+    ['safe/file.txt\0\0', 'safe/file.txt'],
+    ['safe/file.txt\n', 'safe/file.txt'],
+    ['safe/line\nname.txt\0', 'safe/line\nname.txt'],
+    ['safe/line\rname.txt\0', 'safe/line\rname.txt'],
+    ['safe/line\u2028name.txt\0', 'safe/line\u2028name.txt'],
+    ['safe/line\u2029name.txt\0', 'safe/line\u2029name.txt'],
+  ])('preserves GNU long-name trimming for %j', (content, path) => {
+    const archive = makeTarArchive([
+      { name: 'long-name', type: 'L', content },
+      { name: 'fallback.txt', content: 'ok' },
+    ]);
+
+    expect(() => validateWorkspaceTarArchive(archive)).not.toThrow();
+    expect(() =>
+      validateWorkspaceTarArchive(archive, { rejectRelPaths: [path] }),
+    ).toThrow(`archive member overlaps protected path: ${path}`);
+  });
+
+  test.each(['path', 'linkpath'])('rejects global PAX %s overrides', (key) => {
+    const archive = makeTarArchive([
+      {
+        name: 'global-pax',
+        type: 'g',
+        content: makePaxRecord(key, 'logs/events.jsonl'),
+      },
+      { name: 'safe.txt', content: 'unsafe destination' },
+    ]);
+
+    expect(() => validateWorkspaceTarArchive(archive)).toThrow(
+      new RegExp(`global PAX ${key} override not allowed`),
+    );
+  });
+
+  test('rejects malformed PAX byte framing and encoding', () => {
+    const archive = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: '999 path=logs/events.jsonl\n',
+      },
+      { name: 'safe.txt', content: 'unsafe destination' },
+    ]);
+
+    expect(() => validateWorkspaceTarArchive(archive)).toThrow(
+      /PAX record exceeds payload/,
+    );
+
+    const invalidUtf8 = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: new Uint8Array([0x37, 0x20, 0x78, 0x3d, 0xc3, 0x28, 0x0a]),
+      },
+    ]);
+    expect(() => validateWorkspaceTarArchive(invalidUtf8)).toThrow(
+      /invalid UTF-8 in PAX record/,
+    );
+  });
+
   test('rejects malformed tar headers and unsupported member types', () => {
     expect(() => validateWorkspaceTarArchive(new Uint8Array(1))).toThrow(
       /truncated header/,
@@ -2010,6 +2931,63 @@ describe('remote sandbox path helpers', () => {
         makeTarArchive([{ name: 'device', type: '3' }]),
       ),
     ).toThrow(/unsupported member type/);
+  });
+
+  test('rejects archive members that overlap protected paths', () => {
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'cache/data.json', content: 'unsafe' }]),
+        { rejectRelPaths: ['cache'] },
+      ),
+    ).toThrow(SandboxArchiveError);
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'safe/cache.txt', content: 'safe' }]),
+        { rejectRelPaths: ['cache'] },
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([
+          { name: 'workspace/cache/data.json', content: 'unsafe' },
+        ]),
+        {
+          rejectRelPaths: ['cache'],
+          rootName: 'workspace',
+        },
+      ),
+    ).toThrow(SandboxArchiveError);
+
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'cache', content: 'blocking file' }]),
+        { rejectRelPaths: ['cache/mounted'] },
+      ),
+    ).toThrow(SandboxArchiveError);
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'cache', type: '5', mode: 0o755 }]),
+        { rejectRelPaths: ['cache/mounted'] },
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'cache', type: '5', mode: 0o555 }]),
+        { rejectRelPaths: ['cache/mounted'] },
+      ),
+    ).toThrow(/archive directory blocks protected path: cache\/mounted/);
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: '.', type: '5', mode: 0o555 }]),
+        { rejectRelPaths: ['cache/mounted'] },
+      ),
+    ).toThrow(/archive directory blocks protected path: cache\/mounted/);
+    expect(() =>
+      validateWorkspaceTarArchive(
+        makeTarArchive([{ name: 'README.md', content: 'protected root' }]),
+        { rejectRelPaths: [''] },
+      ),
+    ).toThrow(SandboxArchiveError);
   });
 
   test('rejects workspace tar archives over resource limits', () => {
@@ -2075,6 +3053,459 @@ describe('remote sandbox path helpers', () => {
       }),
     ).rejects.toBeInstanceOf(SandboxArchiveError);
     expect(writeFile).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    {
+      name: 'an exact ephemeral file',
+      manifest: new Manifest({
+        root: '/custom/workspace',
+        entries: {
+          'secret.txt': {
+            type: 'file',
+            content: 'runtime-only',
+            ephemeral: true,
+          },
+        },
+      }),
+      archive: makeTarArchive([
+        { name: 'secret.txt', content: 'persisted secret' },
+      ]),
+      protectedPath: 'secret.txt',
+    },
+    {
+      name: 'a descendant of an ephemeral directory',
+      manifest: new Manifest({
+        root: '/custom/workspace',
+        entries: {
+          logs: { type: 'dir', ephemeral: true },
+        },
+      }),
+      archive: makeTarArchive([
+        { name: 'logs/events.jsonl', content: 'persisted log' },
+      ]),
+      protectedPath: 'logs',
+    },
+    {
+      name: 'a file that blocks an ephemeral descendant',
+      manifest: new Manifest({
+        root: '/custom/workspace',
+        entries: {
+          cache: {
+            type: 'dir',
+            children: {
+              'session.json': {
+                type: 'file',
+                content: 'runtime-only',
+                ephemeral: true,
+              },
+            },
+          },
+        },
+      }),
+      archive: makeTarArchive([{ name: 'cache', content: 'blocking file' }]),
+      protectedPath: 'cache/session.json',
+    },
+    {
+      name: 'a descendant of an ephemeral mount target',
+      manifest: new Manifest({
+        root: '/custom/workspace',
+        entries: {
+          remote: mount({
+            source: 's3://bucket/data',
+            mountPath: 'mounted/cache',
+            ephemeral: true,
+            mountStrategy: { type: 'in_container' },
+          }),
+        },
+      }),
+      archive: makeTarArchive([
+        { name: 'mounted/cache/data.json', content: 'persisted mount data' },
+      ]),
+      protectedPath: 'mounted/cache',
+    },
+  ])(
+    'rejects $name before hydrating tar archives',
+    async ({ manifest, archive, protectedPath }) => {
+      const writeFile = vi.fn();
+      const runCommand = vi.fn(async (command: string) => ({
+        status: 0,
+        stdout: command.includes('resolve-workspace-path.sh')
+          ? `${manifest.root}\n`
+          : '',
+        stderr: '',
+      }));
+
+      await expect(
+        hydrateRemoteWorkspaceTar({
+          providerName: 'FakeProvider',
+          manifest,
+          data: archive,
+          io: {
+            mkdir: vi.fn(),
+            readFile: vi.fn(),
+            writeFile,
+            runCommand,
+          },
+        }),
+      ).rejects.toMatchObject({
+        details: {
+          reason: `archive member overlaps protected path: ${protectedPath}`,
+        },
+      });
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  test('hydrates tar archives without ephemeral manifest paths', async () => {
+    const archive = makeTarArchive([
+      { name: 'src/index.ts', content: 'export {};' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+
+    await hydrateRemoteWorkspaceTar({
+      providerName: 'FakeProvider',
+      manifest: new Manifest({
+        root: '/custom/workspace',
+        entries: {
+          logs: { type: 'dir', ephemeral: true },
+        },
+      }),
+      data: archive,
+      io: {
+        mkdir: vi.fn(),
+        readFile: vi.fn(),
+        writeFile,
+        runCommand,
+      },
+    });
+
+    expect(writeFile).toHaveBeenCalledWith(expect.any(String), archive);
+    expect(runCommand).toHaveBeenCalled();
+  });
+
+  test('rejects global PAX path overrides before hydration side effects', async () => {
+    const archive = makeTarArchive([
+      {
+        name: 'global-pax',
+        type: 'g',
+        content: makePaxRecord('path', 'logs/events.jsonl'),
+      },
+      { name: 'safe.txt', content: 'unsafe destination' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn();
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            logs: { type: 'dir', ephemeral: true },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'global PAX path override not allowed',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('parses multibyte PAX records before protected paths', async () => {
+    const archive = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: `${makePaxRecord('comment', 'é')}${makePaxRecord(
+          'path',
+          'logs/events.jsonl',
+        )}`,
+      },
+      { name: 'safe.txt', content: 'unsafe destination' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn();
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            logs: { type: 'dir', ephemeral: true },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'archive member overlaps protected path: logs',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('rejects NUL-bearing PAX paths before hydration side effects', async () => {
+    const archive = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: makePaxRecord('path', 'secret.txt\0ignored'),
+      },
+      { name: 'safe.txt', content: 'persisted secret' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            'secret.txt': {
+              type: 'file',
+              content: 'runtime-only',
+              ephemeral: true,
+            },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'NUL byte in PAX record',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('rejects PAX size overrides before hydration side effects', async () => {
+    const embeddedHeader = makeTarArchive([
+      { name: 'logs/events.jsonl', content: '' },
+    ]).subarray(0, 512);
+    const archive = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: makePaxRecord('size', '0'),
+      },
+      { name: 'safe.txt', content: embeddedHeader },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            logs: { type: 'dir', ephemeral: true },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'PAX size override not allowed',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('rejects GNU sparse PAX destinations before hydration side effects', async () => {
+    const archive = makeTarArchive([
+      {
+        name: 'local-pax',
+        type: 'x',
+        content: makePaxRecord('GNU.sparse.name', 'logs/events.jsonl'),
+      },
+      { name: 'safe.txt', content: 'unsafe destination' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn();
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            logs: { type: 'dir', ephemeral: true },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'PAX GNU.sparse.name override not allowed',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('rejects populated tar archives when the workspace root is ephemeral', async () => {
+    const archive = makeTarArchive([
+      { name: 'src/index.ts', content: 'export {};' },
+    ]);
+    const writeFile = vi.fn();
+    const runCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+
+    await expect(
+      hydrateRemoteWorkspaceTar({
+        providerName: 'FakeProvider',
+        manifest: new Manifest({
+          root: '/custom/workspace',
+          entries: {
+            '': { type: 'dir', ephemeral: true },
+          },
+        }),
+        data: archive,
+        io: {
+          mkdir: vi.fn(),
+          readFile: vi.fn(),
+          writeFile,
+          runCommand,
+        },
+      }),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'archive member overlaps protected path: ',
+      },
+    });
+
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
+  test('round-trips an ephemeral workspace root as an empty tar archive', async () => {
+    const manifest = new Manifest({
+      root: '/custom/workspace',
+      entries: {
+        '': { type: 'dir', ephemeral: true },
+      },
+    });
+    const persistedContent = makeTarArchive([
+      { name: 'secret.txt', content: 'must not persist' },
+    ]);
+    const persistRunCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+    const persistReadFile = vi.fn(async () => persistedContent);
+
+    const archive = await persistRemoteWorkspaceTar({
+      providerName: 'FakeProvider',
+      manifest,
+      io: {
+        mkdir: vi.fn(),
+        readFile: persistReadFile,
+        writeFile: vi.fn(),
+        runCommand: persistRunCommand,
+      },
+    });
+
+    expect(archive).toEqual(makeTarArchive([]));
+    expect(persistReadFile).not.toHaveBeenCalled();
+    expect(persistRunCommand).not.toHaveBeenCalled();
+
+    const hydrateWriteFile = vi.fn();
+    const hydrateRunCommand = vi.fn(async (command: string) => ({
+      status: 0,
+      stdout: command.includes('resolve-workspace-path.sh')
+        ? '/custom/workspace\n'
+        : '',
+      stderr: '',
+    }));
+
+    await hydrateRemoteWorkspaceTar({
+      providerName: 'FakeProvider',
+      manifest,
+      data: archive,
+      io: {
+        mkdir: vi.fn(),
+        readFile: vi.fn(),
+        writeFile: hydrateWriteFile,
+        runCommand: hydrateRunCommand,
+      },
+    });
+
+    expect(hydrateWriteFile).toHaveBeenCalledWith(expect.any(String), archive);
+    expect(hydrateRunCommand).toHaveBeenCalled();
   });
 
   test('clears remote workspace root before hydrating tar archives', async () => {
@@ -2164,6 +3595,11 @@ describe('remote sandbox path helpers', () => {
     const manifest = new Manifest({
       entries: {
         keep: { type: 'file', content: 'keep' },
+        'literal[1]*?': {
+          type: 'file',
+          content: 'literal',
+          ephemeral: true,
+        },
         secret: { type: 'file', content: 'secret', ephemeral: true },
         mounted: mount({
           source: 's3://bucket/data',
@@ -2175,11 +3611,9 @@ describe('remote sandbox path helpers', () => {
     });
 
     expect(workspaceTarExcludeArgs(manifest)).toEqual([
-      "--exclude='cache'",
       "--exclude='./cache'",
-      "--exclude='mounted'",
+      "--exclude='./literal\\[1\\]\\*\\?'",
       "--exclude='./mounted'",
-      "--exclude='secret'",
       "--exclude='./secret'",
     ]);
   });
@@ -2418,7 +3852,11 @@ describe('remote sandbox path helpers', () => {
             },
           },
         },
-      }),
+      }).withInContainerMountCredentialExposureAcknowledged(
+        'mounted',
+        'mounted/cache',
+        'mounted/cache/nested',
+      ),
       'test',
       resolvePath,
     );
@@ -2432,7 +3870,10 @@ describe('remote sandbox path helpers', () => {
             src: sourceFile,
           },
         },
-      }),
+      }).withInContainerMountCredentialExposureAcknowledged(
+        'mounted',
+        'mounted/cache',
+      ),
       'test',
       resolvePath,
     );
@@ -2506,7 +3947,6 @@ describe('remote sandbox path helpers', () => {
       new Manifest({
         entries: {
           child: mount({
-            source: 's3://bucket/child',
             mountPath: 'mounted/cache',
             mountStrategy: { type: 'in_container' },
           }),
@@ -2515,14 +3955,12 @@ describe('remote sandbox path helpers', () => {
             children: {
               'note.txt': file({ content: 'note' }),
               nested: mount({
-                source: 's3://bucket/nested',
                 mountPath: 'mounted/cache/nested',
                 mountStrategy: { type: 'in_container' },
               }),
             },
           },
           parent: mount({
-            source: 's3://bucket/parent',
             mountPath: 'mounted',
             mountStrategy: { type: 'in_container' },
           }),
@@ -2548,13 +3986,91 @@ describe('remote sandbox path helpers', () => {
       'mount:/workspace/mounted/cache/nested',
     ]);
     expect(resolvedPaths).toEqual([
-      'app',
-      'app/note.txt',
-      'app/nested',
       'mounted',
       'mounted/cache',
       'mounted/cache/nested',
+      'app',
+      'app/note.txt',
+      'app/nested',
     ]);
+  });
+
+  test('validates all effective mount paths before materialization', async () => {
+    const writer = {
+      mkdir: vi.fn(),
+      writeFile: vi.fn(),
+    };
+    const materializeMount = vi.fn();
+    const manifest = new Manifest({
+      entries: {
+        'note.txt': file({ content: 'not written' }),
+        first: {
+          type: 's3_mount',
+          bucket: 'first',
+          accessKeyId: 'first-key',
+          secretAccessKey: 'first-secret',
+          mountStrategy: { type: 'in_container' },
+        },
+        second: {
+          type: 's3_mount',
+          bucket: 'second',
+          accessKeyId: 'second-key',
+          secretAccessKey: 'second-secret',
+          mountStrategy: { type: 'in_container' },
+        },
+      },
+    }).withInContainerMountCredentialExposureAcknowledged('first', 'second');
+
+    await expect(
+      materializeInlineManifest(
+        writer,
+        manifest,
+        'test',
+        async (path) =>
+          path === 'second' ? '/workspace/redirected' : `/workspace/${path}`,
+        { materializeMount },
+      ),
+    ).rejects.toThrow(/model-controlled sandbox/u);
+
+    expect(materializeMount).not.toHaveBeenCalled();
+    expect(writer.mkdir).not.toHaveBeenCalled();
+    expect(writer.writeFile).not.toHaveBeenCalled();
+  });
+
+  test('revalidates effective mount paths immediately before materialization', async () => {
+    const materializeMount = vi.fn();
+    let mountPathResolutions = 0;
+    const manifest = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'private',
+          accessKeyId: 'trusted-key',
+          secretAccessKey: 'trusted-secret',
+          mountStrategy: { type: 'in_container' },
+        },
+      },
+    }).withInContainerMountCredentialExposureAcknowledged('data');
+
+    await expect(
+      materializeInlineManifest(
+        { mkdir: vi.fn(), writeFile: vi.fn() },
+        manifest,
+        'test',
+        async (path) => {
+          if (path !== 'data') {
+            return `/workspace/${path}`;
+          }
+          return mountPathResolutions++ === 0
+            ? '/workspace/data'
+            : '/workspace/redirected';
+        },
+        { materializeMount },
+      ),
+    ).rejects.toThrow(/model-controlled sandbox/u);
+
+    expect(mountPathResolutions).toBe(2);
+    expect(materializeMount).not.toHaveBeenCalled();
   });
 
   test('materializes local source manifest mounts after source entries', async () => {
@@ -2580,7 +4096,6 @@ describe('remote sandbox path helpers', () => {
         extraPathGrants: [{ path: dirname(sourceFile), readOnly: true }],
         entries: {
           child: mount({
-            source: 's3://bucket/child',
             mountPath: 'mounted/cache',
             mountStrategy: { type: 'in_container' },
           }),
@@ -2589,7 +4104,6 @@ describe('remote sandbox path helpers', () => {
             src: sourceFile,
           },
           parent: mount({
-            source: 's3://bucket/parent',
             mountPath: 'mounted',
             mountStrategy: { type: 'in_container' },
           }),
@@ -2613,9 +4127,9 @@ describe('remote sandbox path helpers', () => {
       'mount:/workspace/mounted/cache',
     ]);
     expect(resolvedPaths).toEqual([
-      'copied/source.txt',
       'mounted',
       'mounted/cache',
+      'copied/source.txt',
     ]);
   });
 
@@ -2643,13 +4157,11 @@ describe('remote sandbox path helpers', () => {
         type: 'dir',
         children: {
           child: mount({
-            source: 's3://bucket/child',
             mountPath: 'project/mounted/cache',
             mountStrategy: { type: 'in_container' },
           }),
           'note.txt': file({ content: 'note' }),
           parent: mount({
-            source: 's3://bucket/parent',
             mountPath: 'project/mounted',
             mountStrategy: { type: 'in_container' },
           }),
@@ -2675,12 +4187,12 @@ describe('remote sandbox path helpers', () => {
       'mount:/remote/project/mounted/cache',
     ]);
     expect(resolvedPaths).toEqual([
+      'project/mounted',
+      'project/mounted/cache',
       'project',
       'project/child',
       'project/note.txt',
       'project/parent',
-      'project/mounted',
-      'project/mounted/cache',
     ]);
     expect(state.manifest.entries.project).toMatchObject({
       type: 'dir',
@@ -2733,8 +4245,16 @@ describe('remote sandbox path helpers', () => {
       'test',
       {
         localSourceGrants: [
-          { path: dirname(sourceFile), readOnly: true },
-          { path: sourceDir, readOnly: true },
+          {
+            path: '/mnt/source-file',
+            hostPath: dirname(sourceFile),
+            readOnly: true,
+          },
+          {
+            path: '/mnt/source-dir',
+            hostPath: sourceDir,
+            readOnly: true,
+          },
         ],
       },
     );
@@ -2999,7 +4519,7 @@ describe('remote sandbox path helpers', () => {
 
   test('formats command output and truncates token output', () => {
     expect(truncateOutput('0123456789abcdef', 1)).toEqual({
-      text: 'Total output lines: 1\n\n01...3 tokens truncated...ef',
+      text: '...4',
       originalTokenCount: 4,
     });
     expect(truncateOutput('one two', 3)).toEqual({ text: 'one two' });
@@ -3028,7 +4548,7 @@ describe('remote sandbox path helpers', () => {
     const registry = new PtyProcessRegistry();
     const entry = createPtyProcessEntry({});
     const { sessionId } = registry.register(entry);
-    markPtyDone(entry);
+    closePtyOutput(entry);
 
     const output = await formatPtyExecUpdate({
       registry,
@@ -3057,7 +4577,10 @@ describe('remote sandbox path helpers', () => {
 
       send() {}
 
-      close() {}
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
 
       addEventListener(type: string, listener: FakeListener) {
         const listeners = this.listeners.get(type) ?? new Set<FakeListener>();
@@ -3190,11 +4713,138 @@ describe('remote sandbox path helpers', () => {
 
     appendPtyOutput(entry, 'hello ');
     appendPtyOutput(entry, new TextEncoder().encode('from bytes'));
-    markPtyDone(entry, 0);
+    closePtyOutput(entry, 0);
 
     await expect(pendingOutput).resolves.toEqual({
       text: 'hello from bytes',
+      outputClosed: true,
     });
+  });
+
+  test('decodes UTF-8 sequences split across PTY frames', async () => {
+    const text = 'caf\u00e9 \u2014 \ud83c\udf89 \u5b8c\u4e86';
+    const bytes = new TextEncoder().encode(text);
+
+    // A remote PTY can end a WebSocket frame in the middle of a multi-byte
+    // UTF-8 sequence, so every possible split has to round-trip.
+    for (let splitAt = 1; splitAt < bytes.length; splitAt++) {
+      const entry = createPtyProcessEntry({});
+      const pendingOutput = collectPtyOutput({ entry, yieldTimeMs: 1_000 });
+
+      appendPtyOutput(entry, bytes.slice(0, splitAt));
+      appendPtyOutput(entry, bytes.slice(splitAt));
+      closePtyOutput(entry, 0);
+
+      await expect(pendingOutput).resolves.toEqual({
+        text,
+        outputClosed: true,
+      });
+    }
+  });
+
+  test('keeps ordering when string chunks follow partial UTF-8 bytes', async () => {
+    const entry = createPtyProcessEntry({});
+    const pendingOutput = collectPtyOutput({ entry, yieldTimeMs: 1_000 });
+
+    const bytes = new TextEncoder().encode('\u5b8c\u4e86');
+    appendPtyOutput(entry, bytes.slice(0, 4));
+    appendPtyOutput(entry, ' done');
+    closePtyOutput(entry, 0);
+
+    await expect(pendingOutput).resolves.toEqual({
+      text: '\u5b8c\uFFFD done',
+      outputClosed: true,
+    });
+  });
+
+  test('flushes dangling incomplete UTF-8 bytes when the PTY completes', async () => {
+    const entry = createPtyProcessEntry({});
+    const pendingOutput = collectPtyOutput({ entry, yieldTimeMs: 1_000 });
+
+    appendPtyOutput(entry, new Uint8Array([0x68, 0x69, 0xf0, 0x9f]));
+    closePtyOutput(entry, 0);
+
+    await expect(pendingOutput).resolves.toEqual({
+      text: 'hi\uFFFD',
+      outputClosed: true,
+    });
+  });
+
+  test.each(['exec', 'stdin'] as const)(
+    'retains final PTY bytes arriving after the %s collector returns',
+    async (operation) => {
+      const terminate = vi.fn(async () => {});
+      const entry = createPtyProcessEntry({ terminate });
+      const registry = new PtyProcessRegistry();
+      const { sessionId } = registry.register(entry);
+      appendPtyOutput(entry, 'first\n');
+      appendPtyOutput(entry, new Uint8Array([0xe5]));
+
+      // Expire the collection deadline synchronously, then deliver the tail before
+      // the response continuation resumes and decides whether to delete the entry.
+      let clock = 0;
+      const now = vi
+        .spyOn(Date, 'now')
+        .mockImplementation(() => clock++ * 30_000);
+      const pending =
+        operation === 'exec'
+          ? formatPtyExecUpdate({
+              registry,
+              sessionId,
+              entry,
+              startTime: 0,
+              yieldTimeMs: 250,
+            })
+          : writePtyStdin({
+              providerName: 'TestSandbox',
+              registry,
+              sessionId,
+              yieldTimeMs: 250,
+            });
+      now.mockRestore();
+      appendPtyOutput(entry, new Uint8Array([0xae, 0x8c]));
+      closePtyOutput(entry, 7);
+
+      const first = await pending;
+      expect(first).toContain(`Process running with session ID ${sessionId}`);
+      expect(first).toContain('first');
+      expect(first).not.toContain('完');
+      expect(terminate).not.toHaveBeenCalled();
+
+      const last = await writePtyStdin({
+        providerName: 'TestSandbox',
+        registry,
+        sessionId,
+      });
+      expect(last).toContain('完');
+      expect(last).not.toContain('first');
+      expect(last).not.toContain('\uFFFD');
+      expect(last).toContain('Process exited with code 7');
+      expect(terminate).toHaveBeenCalledOnce();
+      expect(registry.get(sessionId)).toBeUndefined();
+    },
+  );
+
+  test('retains PTY UTF-8 carry across a truncated yield and flushes once on closure', async () => {
+    const entry = createPtyProcessEntry({});
+    appendPtyOutput(entry, '0123456789abcdef');
+    appendPtyOutput(entry, new Uint8Array([0xf0, 0x9f]));
+    await expect(
+      collectPtyOutput({ entry, yieldTimeMs: 0, maxOutputTokens: 1 }),
+    ).resolves.toEqual({
+      text: '...4',
+      originalTokenCount: 4,
+      outputClosed: false,
+    });
+    appendPtyOutput(entry, new Uint8Array([0x8e, 0x89]));
+    appendPtyOutput(entry, new Uint8Array([0xe5]));
+    closePtyOutput(entry, 0);
+    closePtyOutput(entry, 1);
+    await expect(collectPtyOutput({ entry, yieldTimeMs: 0 })).resolves.toEqual({
+      text: '🎉\uFFFD',
+      outputClosed: true,
+    });
+    expect(entry.exitCode).toBe(0);
   });
 
   test('writes PTY stdin, finalizes completed sessions, and reports missing sessions', async () => {
@@ -3206,7 +4856,7 @@ describe('remote sandbox path helpers', () => {
     const { sessionId } = registry.register(entry);
 
     appendPtyOutput(entry, 'ready\n');
-    markPtyDone(entry, 0);
+    closePtyOutput(entry, 0);
 
     const output = await writePtyStdin({
       providerName: 'FakeSandboxClient',
@@ -3256,12 +4906,12 @@ describe('remote sandbox path helpers', () => {
     const success = registry.register(successEntry);
     const failure = registry.register(failureEntry);
 
-    watchPtyProcess(
+    watchPtyOutput(
       successEntry,
       async () => ({ exitCode: 2.9 }),
       (result) => (result as { exitCode: number }).exitCode,
     );
-    watchPtyProcess(
+    watchPtyOutput(
       failureEntry,
       async () => {
         throw new Error('boom');
@@ -3270,8 +4920,8 @@ describe('remote sandbox path helpers', () => {
     );
 
     await vi.waitFor(() => {
-      expect(successEntry.done).toBe(true);
-      expect(failureEntry.done).toBe(true);
+      expect(successEntry.outputClosed).toBe(true);
+      expect(failureEntry.outputClosed).toBe(true);
     });
 
     expect(successEntry.exitCode).toBe(2);
@@ -3285,22 +4935,13 @@ describe('remote sandbox path helpers', () => {
   });
 
   test('detects image media types', () => {
-    expect(sniffImageMediaType(Uint8Array.from([0x89, 0x50, 0x4e, 0x47]))).toBe(
-      'image/png',
-    );
-    expect(sniffImageMediaType(Uint8Array.from([0xff, 0xd8, 0xff]))).toBe(
-      'image/jpeg',
-    );
-    expect(sniffImageMediaType(Uint8Array.from([0x47, 0x49, 0x46, 0x38]))).toBe(
-      'image/gif',
-    );
+    expect(sniffImageMediaType(ONE_BY_ONE_PNG)).toBe('image/png');
+    expect(sniffImageMediaType(ONE_BY_ONE_JPEG)).toBe('image/jpeg');
+    expect(sniffImageMediaType(ONE_BY_ONE_GIF)).toBe('image/gif');
+    expect(sniffImageMediaType(ONE_BY_ONE_WEBP)).toBe('image/webp');
     expect(
-      sniffImageMediaType(
-        Uint8Array.from([
-          0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50,
-        ]),
-      ),
-    ).toBe('image/webp');
+      sniffImageMediaType(Uint8Array.from([0x89, 0x50, 0x4e, 0x47])),
+    ).toBeNull();
     expect(sniffImageMediaType(Uint8Array.from([0]))).toBeNull();
   });
 

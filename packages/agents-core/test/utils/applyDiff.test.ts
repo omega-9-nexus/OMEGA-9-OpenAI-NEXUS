@@ -41,6 +41,45 @@ describe('applyDiff', () => {
     );
   });
 
+  it.each([
+    [
+      'insertion',
+      'alpha\r\nbeta\r\n',
+      '@@\n alpha\n+inserted\n beta',
+      'alpha\r\ninserted\r\nbeta\r\n',
+    ],
+    [
+      'replacement',
+      'alpha\r\nbeta\r\n',
+      '@@\n alpha\n-beta\n+gamma',
+      'alpha\r\ngamma\r\n',
+    ],
+    [
+      'EOF insertion without a final newline',
+      'alpha\r\nbeta',
+      '@@\n alpha\n beta\n+inserted',
+      'alpha\r\nbeta\r\ninserted',
+    ],
+    [
+      'EOF replacement without a final newline',
+      'alpha\r\nbeta',
+      '@@\n alpha\n-beta\n+gamma',
+      'alpha\r\ngamma',
+    ],
+  ])(
+    'preserves CRLF line endings for %s hunks',
+    (_name, input, diff, expected) => {
+      expect(applyDiff(input, diff)).toBe(expected);
+    },
+  );
+
+  it('preserves mixed line endings byte-for-byte outside inserted LF content', () => {
+    const input = 'alpha\r\nbeta\ngamma';
+    const diff = '@@\n alpha\r\n beta\n+inserted\n gamma';
+
+    expect(applyDiff(input, diff)).toBe('alpha\r\nbeta\ninserted\ngamma');
+  });
+
   it('applies V4A replacements with context', () => {
     const input = ['line1', 'line2', 'line3'].join('\n') + '\n';
     const diff = ['@@ line1', '-line2', '+updated', ' line3'].join('\n');
@@ -53,6 +92,35 @@ describe('applyDiff', () => {
     const diff = ['@@ keep', '-remove me', ' stay'].join('\n');
     const result = applyDiff(input, diff);
     expect(result).toBe(['keep', 'stay'].join('\n') + '\n');
+  });
+
+  it('appends EOF hunks without changing the trailing newline state', () => {
+    const diff = ['@@', '+c', '*** End of File'].join('\n');
+
+    expect(applyDiff('a\nb\n', diff)).toBe('a\nb\nc\n');
+    expect(applyDiff('a\nb', diff)).toBe('a\nb\nc');
+  });
+
+  it('matches EOF context at the final occurrence across multiple hunks', () => {
+    const input = 'start\nx\nfoo\ny\nfoo\n';
+    const diff = [
+      '@@',
+      '-start',
+      '+updated',
+      '@@',
+      ' foo',
+      '+added',
+      '*** End of File',
+    ].join('\n');
+
+    expect(applyDiff(input, diff)).toBe('updated\nx\nfoo\ny\nfoo\nadded\n');
+  });
+
+  it('preserves an intentional blank line before an EOF append', () => {
+    const input = 'a\n\n';
+    const diff = ['@@', '+b', '*** End of File'].join('\n');
+
+    expect(applyDiff(input, diff)).toBe('a\n\nb\n');
   });
 
   it('applies V4A context marker diffs (class method rename)', () => {
@@ -87,6 +155,165 @@ describe('applyDiff', () => {
         '    foo = Foo()',
         '    print(foo.rand())',
       ].join('\n') + '\n',
+    );
+  });
+
+  it('applies stacked anchors in sequence', () => {
+    const input =
+      [
+        'class BaseClass',
+        '    def search():',
+        '        pass',
+        '',
+        'class Subclass',
+        '    def search():',
+        '        pass',
+      ].join('\n') + '\n';
+    const diff = [
+      '@@ class BaseClass',
+      '@@     def search():',
+      '-        pass',
+      '+        raise NotImplementedError()',
+      '@@ class Subclass',
+      '@@     def search():',
+      '-        pass',
+      '+        raise NotImplementedError()',
+    ].join('\n');
+
+    expect(applyDiff(input, diff)).toBe(
+      [
+        'class BaseClass',
+        '    def search():',
+        '        raise NotImplementedError()',
+        '',
+        'class Subclass',
+        '    def search():',
+        '        raise NotImplementedError()',
+      ].join('\n') + '\n',
+    );
+  });
+
+  it('reuses a prior parent anchor across stacked hunks', () => {
+    const input =
+      [
+        'class Target',
+        '    def first():',
+        '        pass',
+        '',
+        '    def second():',
+        '        pass',
+      ].join('\n') + '\n';
+    const diff = [
+      '@@ class Target',
+      '@@     def first():',
+      '-        pass',
+      '+        return 1',
+      '@@ class Target',
+      '@@     def second():',
+      '-        pass',
+      '+        return 2',
+    ].join('\n');
+
+    expect(applyDiff(input, diff)).toBe(
+      [
+        'class Target',
+        '    def first():',
+        '        return 1',
+        '',
+        '    def second():',
+        '        return 2',
+      ].join('\n') + '\n',
+    );
+  });
+
+  it('uses each stacked anchor to narrow the target', () => {
+    const input =
+      [
+        'class First',
+        '    def target():',
+        '        return 0',
+        '',
+        'class Second',
+        '    def helper():',
+        '        pass',
+        '',
+        '    def target():',
+        '        pass',
+      ].join('\n') + '\n';
+    const diff = [
+      '@@ class Second',
+      '@@     def target():',
+      '-        pass',
+      '+        return 1',
+    ].join('\n');
+
+    expect(applyDiff(input, diff)).toBe(
+      [
+        'class First',
+        '    def target():',
+        '        return 0',
+        '',
+        'class Second',
+        '    def helper():',
+        '        pass',
+        '',
+        '    def target():',
+        '        return 1',
+      ].join('\n') + '\n',
+    );
+  });
+
+  it('rejects partially matched stacked anchors', () => {
+    const input =
+      [
+        'class Target',
+        '    def helper():',
+        '        pass',
+        '',
+        '    def desired():',
+        '        return 1',
+      ].join('\n') + '\n';
+    const diff = [
+      '@@ class Target',
+      '@@     def missing():',
+      '-        pass',
+      '+        return 99',
+    ].join('\n');
+
+    expect(() => applyDiff(input, diff)).toThrow('Invalid Anchor');
+  });
+
+  it('rejects a stacked diff when its first anchor is missing', () => {
+    const input =
+      ['class Wrong', '    def desired():', '        pass'].join('\n') + '\n';
+    const diff = [
+      '@@ class Target',
+      '@@     def desired():',
+      '-        pass',
+      '+        return 99',
+    ].join('\n');
+
+    expect(() => applyDiff(input, diff)).toThrow('Invalid Anchor');
+  });
+
+  it('rejects a missing anchor followed by a bare marker', () => {
+    const input = 'a\nb\n';
+    const diff = ['@@ missing', '@@', '-b', '+B'].join('\n');
+
+    expect(() => applyDiff(input, diff)).toThrow('Invalid Anchor');
+  });
+
+  it('accepts a trailing bare anchor in a stack', () => {
+    const input = 'class Only\n    def run():\n        pass\n';
+    const diff = [
+      '@@ class Only',
+      '@@',
+      '-        pass',
+      '+        return 1',
+    ].join('\n');
+
+    expect(applyDiff(input, diff)).toBe(
+      'class Only\n    def run():\n        return 1\n',
     );
   });
 

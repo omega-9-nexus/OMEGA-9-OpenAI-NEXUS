@@ -283,6 +283,7 @@ export function itemsToMessages(
   const result: ChatCompletionMessageParam[] = [];
   let currentAssistantMsg: ChatCompletionAssistantMessageWithReasoning | null =
     null;
+  let pendingAssistantFunctionCallProviderData: Record<string, unknown> = {};
   const flushAssistantMessage = () => {
     if (currentAssistantMsg) {
       if (
@@ -294,6 +295,7 @@ export function itemsToMessages(
       result.push(currentAssistantMsg);
       currentAssistantMsg = null;
     }
+    pendingAssistantFunctionCallProviderData = {};
   };
   const ensureAssistantMessage = () => {
     if (!currentAssistantMsg) {
@@ -305,19 +307,75 @@ export function itemsToMessages(
     }
     return currentAssistantMsg;
   };
+  // A reasoning item is emitted right before the assistant message it belongs
+  // to, so hand its reasoning back to that message instead of flushing an
+  // assistant turn that carries no content and no tool calls.
+  const takeReasoningOnlyAssistantMessage = () => {
+    const pending: ChatCompletionAssistantMessageWithReasoning | null =
+      currentAssistantMsg;
+    if (
+      !pending ||
+      pending.content !== null ||
+      (pending.tool_calls && pending.tool_calls.length > 0) ||
+      !('reasoning' in pending)
+    ) {
+      return undefined;
+    }
+    currentAssistantMsg = null;
+    return pending;
+  };
   for (const item of items) {
     if (isMessageItem(item)) {
       const { content, role, providerData } = item;
-      flushAssistantMessage();
+      const pendingAssistantToolCallMessage =
+        role === 'assistant' &&
+        currentAssistantMsg?.content === null &&
+        currentAssistantMsg.tool_calls &&
+        currentAssistantMsg.tool_calls.length > 0
+          ? currentAssistantMsg
+          : undefined;
+      const pendingReasoningMsg =
+        role === 'assistant' && !pendingAssistantToolCallMessage
+          ? takeReasoningOnlyAssistantMessage()
+          : undefined;
+      if (!pendingAssistantToolCallMessage) {
+        flushAssistantMessage();
+      }
       if (role === 'assistant') {
-        const assistant: ChatCompletionAssistantMessageParam = {
+        const phase = item.phase ?? providerData?.phase;
+        if (typeof phase !== 'undefined' && phase !== null) {
+          if (phase !== 'commentary' && phase !== 'final_answer') {
+            throw new UserError(
+              `Invalid assistant message phase: ${JSON.stringify(phase)}. Expected "commentary" or "final_answer".`,
+            );
+          }
+
+          const message =
+            'Assistant message phase is not supported by the Chat Completions API. Use the Responses API to preserve assistant message phases.';
+          if (options.strictFeatureValidation) {
+            throw new UserError(message);
+          }
+          logger.warn(`${message} The phase will be dropped.`);
+        }
+        const assistant: ChatCompletionAssistantMessageWithReasoning = {
           role: 'assistant',
           content: extractAllAssistantContent(content),
+          ...(typeof (
+            pendingReasoningMsg?.reasoning ??
+            pendingAssistantToolCallMessage?.reasoning
+          ) === 'string'
+            ? {
+                reasoning:
+                  pendingReasoningMsg?.reasoning ??
+                  pendingAssistantToolCallMessage?.reasoning,
+              }
+            : {}),
           ...getProviderDataWithoutReservedKeys(providerData, [
             'role',
             'content',
             'tool_calls',
             'audio',
+            'phase',
           ]),
         };
 
@@ -331,7 +389,23 @@ export function itemsToMessages(
           }
         }
 
-        result.push(assistant);
+        if (pendingAssistantToolCallMessage) {
+          // A streamed turn may place its function calls before its assistant
+          // message. Keep the pending tool calls on the same Chat Completions
+          // assistant message instead of emitting two consecutive assistants.
+          // Reapply function-call provider data last so streamed and
+          // non-streamed orderings preserve the released message-first
+          // precedence for overlapping provider extension fields.
+          Object.assign(
+            pendingAssistantToolCallMessage,
+            assistant,
+            pendingAssistantFunctionCallProviderData,
+          );
+        } else {
+          // Keep the assistant message pending so following tool calls from the
+          // same turn can attach before the next turn boundary flushes it.
+          currentAssistantMsg = assistant;
+        }
       } else if (role === 'user') {
         result.push({
           role,
@@ -339,6 +413,7 @@ export function itemsToMessages(
           ...getProviderDataWithoutReservedKeys(providerData, [
             'role',
             'content',
+            'phase',
           ]),
         });
       } else if (role === 'system') {
@@ -348,10 +423,17 @@ export function itemsToMessages(
           ...getProviderDataWithoutReservedKeys(providerData, [
             'role',
             'content',
+            'phase',
           ]),
         });
       }
     } else if (item.type === 'reasoning') {
+      if (currentAssistantMsg?.content !== null) {
+        // A reasoning item starts the next assistant turn. Do not let a
+        // completed content-bearing assistant message absorb its reasoning or
+        // following tool calls while waiting for a later flush boundary.
+        flushAssistantMessage();
+      }
       const asst = ensureAssistantMessage();
       // Some third-party providers support reasoning on assistant messages even
       // though it is not part of the official Chat Completions API type.
@@ -419,6 +501,11 @@ export function itemsToMessages(
         'Tool search items are not supported for chat completions. Please use the Responses API when replaying tool search history.',
       );
     } else if (item.type === 'function_call') {
+      if (item.caller?.type === 'program') {
+        throw new UserError(
+          'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
+        );
+      }
       const hasQualifiedOrInvalidName =
         typeof item.name === 'string' &&
         !CHAT_COMPLETIONS_FUNCTION_NAME_PATTERN.test(item.name);
@@ -441,6 +528,10 @@ export function itemsToMessages(
         funcCall.providerData?.function,
         ['name', 'arguments'],
       );
+      const assistantProviderData = getProviderDataWithoutReservedKeys(
+        funcCall.providerData,
+        ['role', 'content', 'tool_calls', 'audio', 'id', 'type', 'function'],
+      );
       toolCalls.push({
         id: funcCall.callId,
         type: 'function',
@@ -453,18 +544,16 @@ export function itemsToMessages(
       });
       asst.tool_calls = toolCalls;
       Object.assign(
-        asst,
-        getProviderDataWithoutReservedKeys(funcCall.providerData, [
-          'role',
-          'content',
-          'tool_calls',
-          'audio',
-          'id',
-          'type',
-          'function',
-        ]),
+        pendingAssistantFunctionCallProviderData,
+        assistantProviderData,
       );
+      Object.assign(asst, assistantProviderData);
     } else if (item.type === 'function_call_result') {
+      if (item.caller?.type === 'program') {
+        throw new UserError(
+          'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
+        );
+      }
       flushAssistantMessage();
       const funcOutput = item;
       const toolContent = normalizeFunctionCallOutputForChat(
@@ -483,12 +572,20 @@ export function itemsToMessages(
         ]),
       });
     } else if (item.type === 'unknown') {
+      // An unknown provider item ends the current assistant turn. Flushing here
+      // keeps it in history order and stops reasoning from carrying across it
+      // to an assistant message it does not belong to.
+      flushAssistantMessage();
       result.push({
         ...item.providerData,
       } as any);
     } else if (item.type === 'compaction') {
       throw new UserError(
         'Compaction items are not supported for chat completions. Please use the Responses API when working with compaction.',
+      );
+    } else if (item.type === 'program' || item.type === 'program_output') {
+      throw new UserError(
+        'Programmatic Tool Calling history is not supported for chat completions. Please use the Responses API.',
       );
     } else {
       const exhaustive = item satisfies never; // ensures that the type is exhaustive

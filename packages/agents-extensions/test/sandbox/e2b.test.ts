@@ -1,18 +1,30 @@
 import {
+  EnvValueReference,
   Manifest,
+  registerEnvValueReference,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
 } from '@openai/agents-core/sandbox';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { ONE_BY_ONE_PNG } from './imageFixture';
 import {
   E2BCloudBucketMountStrategy,
   E2BSandboxClient,
   type E2BSandboxClientOptions,
 } from '../../src/sandbox/e2b';
-import { decodeNativeSnapshotRef } from '../../src/sandbox/shared';
-import { resolvedRemotePathFromValidationCommand } from './remotePathValidation';
+import {
+  decodeNativeSnapshotRef,
+  markRemoteSandboxSessionStateUnsafe,
+} from '../../src/sandbox/shared';
+import {
+  resolvedRemoteEffectivePathFromCommand,
+  resolvedRemotePathFromValidationCommand,
+} from './remotePathValidation';
 import { makeTarArchive } from './tarFixture';
 
 const processMocks = vi.hoisted(() => ({
@@ -133,7 +145,9 @@ describe('E2BSandboxClient', () => {
       pause: pauseMock,
     });
     runMock.mockImplementation(async (command: string) => {
-      const resolvedPath = resolvedRemotePathFromValidationCommand(command);
+      const resolvedPath =
+        resolvedRemotePathFromValidationCommand(command) ??
+        resolvedRemoteEffectivePathFromCommand(command);
       if (resolvedPath) {
         return {
           stdout: `${resolvedPath}\n`,
@@ -264,6 +278,71 @@ describe('E2BSandboxClient', () => {
     expect(output).toContain('boom');
   });
 
+  test('rejects repository options before provider creation or update effects', async () => {
+    const client = new E2BSandboxClient();
+    const session = await client.create(new Manifest());
+    vi.clearAllMocks();
+    const manifest = new Manifest({
+      entries: { app: { type: 'git_repo', repo: 'owner/repo' } },
+    });
+    manifest.entries.app.repo = '--upload-pack=unused #://';
+    await expect(client.create(manifest)).rejects.toThrow(
+      'git_repo repository URL must not start with "-".',
+    );
+    await expect(session.applyManifest(manifest)).rejects.toThrow(
+      'git_repo repository URL must not start with "-".',
+    );
+    expect(createMock).not.toHaveBeenCalled();
+    expect(runMock).not.toHaveBeenCalled();
+    expect(writeMock).not.toHaveBeenCalled();
+    expect(removeMock).not.toHaveBeenCalled();
+    expect(processMocks.runSandboxProcess).not.toHaveBeenCalled();
+  });
+
+  test('clones a local Git source before uploading its selected file', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agents-e2b-git-test-'));
+    const exec = promisify(execFile);
+    try {
+      await exec('git', ['init', root]);
+      await writeFile(join(root, 'selected.txt'), 'local Git contents');
+      await exec('git', ['-C', root, 'add', 'selected.txt']);
+      await exec('git', [
+        '-C',
+        root,
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-m',
+        'fixture',
+      ]);
+      // Keep the provider mocked but exercise the actual host Git materializer.
+      processMocks.runSandboxProcess.mockImplementation(
+        async (command: string, args: string[]) => {
+          const { stdout } = await exec(command, args);
+          return processSuccess(stdout);
+        },
+      );
+      await new E2BSandboxClient().create(
+        new Manifest({
+          entries: {
+            'selected.txt': {
+              type: 'git_repo',
+              repo: `file://${root}`,
+              subpath: 'selected.txt',
+            },
+          },
+        }),
+      );
+      expect(
+        Buffer.from(files.get('/workspace/selected.txt')!).toString(),
+      ).toBe('local Git contents');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('materializes git_repo file subpaths as files', async () => {
     processMocks.runSandboxProcess.mockImplementation(
       async (_command: string, args: string[]) => {
@@ -271,6 +350,10 @@ describe('E2BSandboxClient', () => {
           return processSuccess('git version 2.0.0');
         }
         if (args[0] === 'clone') {
+          expect(args.slice(-3, -1)).toEqual([
+            '--',
+            'https://example.test/repo.git',
+          ]);
           const tempDir = args[args.length - 1];
           await mkdir(join(tempDir, 'nested'), { recursive: true });
           await writeFile(join(tempDir, 'nested', 'selected.txt'), 'selected');
@@ -606,12 +689,21 @@ describe('E2BSandboxClient', () => {
       chars: 'echo next\n',
       yieldTimeMs: 250,
     });
+    // Deliver the final character in separate callbacks before the SDK reader closes.
+    onData(new Uint8Array([0xe5]));
+    const pendingDone = session.writeStdin({ sessionId, yieldTimeMs: 250 });
+    await Promise.resolve();
+    onData(new Uint8Array([0xae, 0x8c]));
     finishWait({ exitCode: 0 });
-    const done = await session.writeStdin({
+    const done = await pendingDone;
+    expect(done).toContain('完');
+    expect(done).not.toContain('\uFFFD');
+    const missing = await session.writeStdin({
       sessionId,
       yieldTimeMs: 250,
     });
 
+    expect(missing).toContain('session not found');
     expect(next).toContain('echo next');
     expect(done).toContain('Process exited with code 0');
     expect(ptyCreateMock).toHaveBeenCalledWith(
@@ -630,14 +722,21 @@ describe('E2BSandboxClient', () => {
   });
 
   test('terminates PTY execution when the initial stdin write fails', async () => {
-    const handleKillMock = vi.fn(async () => true);
+    let failCleanup!: (error: Error) => void;
+    const handleKillMock = vi.fn(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          failCleanup = reject;
+        }),
+    );
+    const failure = new Error('stdin unavailable');
     const ptyCreateMock = vi.fn(async () => ({
       pid: 42,
       wait: async () => ({ exitCode: 1 }),
       kill: handleKillMock,
     }));
     const ptySendInputMock = vi.fn(async () => {
-      throw new Error('stdin unavailable');
+      throw failure;
     });
     createMock.mockResolvedValueOnce({
       sandboxId: 'sbx_test',
@@ -662,9 +761,17 @@ describe('E2BSandboxClient', () => {
     const client = new E2BSandboxClient();
     const session = await client.create(new Manifest());
 
-    await expect(
-      session.execCommand({ cmd: 'echo ready', tty: true }),
-    ).rejects.toThrow('stdin unavailable');
+    let settled = false;
+    const result = session
+      .execCommand({ cmd: 'echo ready', tty: true })
+      .catch((error) => {
+        settled = true;
+        return error;
+      });
+    await vi.waitFor(() => expect(handleKillMock).toHaveBeenCalledOnce());
+    expect(settled).toBe(false);
+    failCleanup(new Error('kill failed'));
+    expect(await result).toBe(failure);
 
     expect(ptySendInputMock).toHaveBeenCalledOnce();
     expect(handleKillMock).toHaveBeenCalledOnce();
@@ -733,6 +840,72 @@ describe('E2BSandboxClient', () => {
     expect(connectMock).toHaveBeenCalledWith('sbx_test', undefined);
     expect(createMock).toHaveBeenCalledWith('base', {});
     expect(recreated.state.sandboxId).toBe('sbx_test');
+  });
+
+  test('reuses refreshed environment references when recreating a missing sandbox', async () => {
+    let resolveCount = 0;
+    class E2BSecretReference extends EnvValueReference {
+      static readonly type = 'test.e2b_secret_reference';
+
+      constructor(readonly key: string) {
+        super();
+      }
+
+      override serialize(): Record<string, unknown> {
+        return { key: this.key };
+      }
+
+      override async resolve(): Promise<string> {
+        resolveCount += 1;
+        return `credential-${resolveCount}:${this.key}`;
+      }
+    }
+
+    const unregister = registerEnvValueReference(
+      E2BSecretReference,
+      (payload) => {
+        if (typeof payload.key !== 'string') {
+          throw new TypeError('E2B secret reference key must be a string.');
+        }
+        return new E2BSecretReference(payload.key);
+      },
+    );
+    try {
+      const client = new E2BSandboxClient({
+        pauseOnExit: true,
+        template: 'base',
+      });
+      const session = await client.create(
+        new Manifest({
+          environment: {
+            TOKEN: new E2BSecretReference('openai-key'),
+          },
+        }),
+      );
+      const serialized = await client.serializeSessionState(session.state);
+      resolveCount = 0;
+      const restored = await client.deserializeSessionState(serialized);
+      expect(resolveCount).toBe(1);
+      expect(restored.environment).toEqual({
+        TOKEN: 'credential-1:openai-key',
+      });
+      createMock.mockClear();
+      connectMock.mockRejectedValueOnce(new Error('not found'));
+
+      const recreated = await client.resume(restored);
+
+      expect(resolveCount).toBe(1);
+      expect(createMock).toHaveBeenCalledWith('base', {
+        envs: {
+          TOKEN: 'credential-1:openai-key',
+        },
+      });
+      expect(recreated.state.manifest.environment.TOKEN).toBeInstanceOf(
+        E2BSecretReference,
+      );
+    } finally {
+      unregister();
+    }
   });
 
   test('fails fast when reconnect fails with a provider error', async () => {
@@ -967,27 +1140,7 @@ describe('E2BSandboxClient', () => {
     expect(createSnapshotMock).not.toHaveBeenCalled();
   });
 
-  test('falls back to tar snapshots when the workspace root is ephemeral', async () => {
-    const archive = makeTarArchive([{ name: 'keep.txt', content: 'keep' }]);
-    runMock.mockImplementation(async (command: string) => {
-      const resolvedPath = resolvedRemotePathFromValidationCommand(command);
-      if (resolvedPath) {
-        return {
-          stdout: `${resolvedPath}\n`,
-          stderr: '',
-          exitCode: 0,
-        };
-      }
-      const archivePath = command.match(/-cf '([^']+)'/)?.[1];
-      if (archivePath) {
-        files.set(archivePath, archive);
-      }
-      return {
-        stdout: '',
-        stderr: '',
-        exitCode: 0,
-      };
-    });
+  test('persists an empty tar when the workspace root is ephemeral', async () => {
     const client = new E2BSandboxClient({
       workspacePersistence: 'snapshot',
     });
@@ -1001,9 +1154,13 @@ describe('E2BSandboxClient', () => {
         },
       }),
     );
+    runMock.mockClear();
 
-    await expect(session.persistWorkspace()).resolves.toEqual(archive);
+    await expect(session.persistWorkspace()).resolves.toEqual(
+      makeTarArchive([]),
+    );
     expect(createSnapshotMock).not.toHaveBeenCalled();
+    expect(runMock).not.toHaveBeenCalled();
   });
 
   test('resolves configured exposed ports through E2B hosts', async () => {
@@ -1164,6 +1321,13 @@ describe('E2BSandboxClient', () => {
         };
       }
       if (command.startsWith('test -e ')) {
+        if (command.includes('OPENAI_AGENTS_READ_PATH_PROBE_V1')) {
+          return {
+            stdout: '',
+            stderr: 'find: /workspace/missing.txt: No such file or directory',
+            exitCode: 1,
+          };
+        }
         throw Object.assign(new Error('missing path'), {
           exitCode: 1,
           stderr: 'missing path',
@@ -1194,7 +1358,7 @@ describe('E2BSandboxClient', () => {
             mountStrategy: new E2BCloudBucketMountStrategy(),
           },
         },
-      }),
+      }).withInContainerMountCredentialExposureAcknowledged('mounted/logs'),
     );
     await session.close();
 
@@ -1215,7 +1379,257 @@ describe('E2BSandboxClient', () => {
     ).toBe(true);
   });
 
-  test('continues mount setup when E2B throws for install probes', async () => {
+  test('rejects a retargeted effective path before credentialed mounts', async () => {
+    const defaultRun = runMock.getMockImplementation();
+    let mountPathResolutions = 0;
+    runMock.mockImplementation(async (command: string, ...args: unknown[]) => {
+      const resolvedPath = resolvedRemotePathFromValidationCommand(command);
+      if (resolvedPath === '/workspace/mounted/logs') {
+        mountPathResolutions += 1;
+        return {
+          stdout: `${
+            mountPathResolutions === 1 ? resolvedPath : '/workspace/redirected'
+          }\n`,
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return await defaultRun!(command, ...args);
+    });
+
+    const client = new E2BSandboxClient();
+    await expect(
+      client.create(
+        new Manifest({
+          entries: {
+            data: {
+              type: 's3_mount',
+              bucket: 'agent-logs',
+              accessKeyId: 'access-key',
+              secretAccessKey: 'secret-key',
+              mountPath: 'mounted/logs',
+              mountStrategy: new E2BCloudBucketMountStrategy(),
+            },
+          },
+        }).withInContainerMountCredentialExposureAcknowledged('mounted/logs'),
+      ),
+    ).rejects.toThrow(/model-controlled sandbox/u);
+
+    expect(mountPathResolutions).toBe(2);
+    expect(
+      runMock.mock.calls.some(([command]) =>
+        String(command).includes("'rclone' 'mount'"),
+      ),
+    ).toBe(false);
+  });
+
+  test('rejects ambient mount credentials before creating a sandbox', async () => {
+    const client = new E2BSandboxClient({
+      env: {
+        AWS_ACCESS_KEY_ID: 'access-key',
+        AWS_SECRET_ACCESS_KEY: 'secret-key',
+      },
+    });
+
+    await expect(
+      client.create(
+        new Manifest({
+          entries: {
+            data: {
+              type: 's3_mount',
+              bucket: 'agent-logs',
+              mountStrategy: new E2BCloudBucketMountStrategy(),
+            },
+          },
+        }),
+      ),
+    ).rejects.toThrow(/model-controlled sandbox/u);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  test('requires broad acknowledgement for ambient credentials shadowed by inline credentials', async () => {
+    const client = new E2BSandboxClient({
+      env: {
+        AWS_ACCESS_KEY_ID: 'ambient-access-key',
+        AWS_SECRET_ACCESS_KEY: 'ambient-secret-key',
+      },
+    });
+    const manifest = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          accessKeyId: 'inline-access-key',
+          secretAccessKey: 'inline-secret-key',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      },
+    }).withInContainerMountCredentialExposureAcknowledged('data');
+
+    await expect(client.create(manifest)).rejects.toThrow(
+      /broad credential authority/iu,
+    );
+    await expect(
+      new E2BSandboxClient({
+        env: {
+          GOOGLE_APPLICATION_CREDENTIALS: '/run/secrets/gcp.json',
+        },
+      }).create(
+        new Manifest({
+          entries: {
+            data: {
+              type: 'gcs_mount',
+              bucket: 'agent-logs',
+              serviceAccountCredentials: 'inline-service-account-credentials',
+              mountStrategy: new E2BCloudBucketMountStrategy(),
+            },
+          },
+        }).withInContainerMountCredentialExposureAcknowledged('data'),
+      ),
+    ).rejects.toThrow(/broad credential authority/iu);
+    await expect(
+      new E2BSandboxClient({
+        env: {
+          GOOGLE_APPLICATION_CREDENTIALS: '/run/secrets/gcp.json',
+        },
+      }).create(
+        new Manifest({
+          entries: {
+            data: {
+              type: 'gcs_mount',
+              bucket: 'agent-logs',
+              mountStrategy: {
+                type: 'e2b_cloud_bucket',
+                pattern: { type: 'mountpoint' },
+              },
+            },
+          },
+        }),
+      ),
+    ).rejects.toThrow(
+      /SDK-supported strategy, provider, mount type, and pattern/iu,
+    );
+    await expect(
+      new E2BSandboxClient({
+        env: {
+          RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID: 'partial-access-key',
+        },
+      }).create(
+        manifest.withInContainerMountBroadCredentialExposureAcknowledged(
+          'data',
+        ),
+      ),
+    ).rejects.toThrow(/both ACCESS_KEY_ID and SECRET_ACCESS_KEY/iu);
+    expect(createMock).not.toHaveBeenCalled();
+  });
+
+  test('rejects dynamic ambient mount credentials before remote effects', async () => {
+    const client = new E2BSandboxClient({
+      env: {
+        AWS_ACCESS_KEY_ID: 'access-key',
+        AWS_SECRET_ACCESS_KEY: 'secret-key',
+      },
+    });
+    const session = await client.create(new Manifest());
+    runMock.mockClear();
+
+    await expect(
+      session.materializeEntry({
+        path: 'data',
+        entry: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      }),
+    ).rejects.toThrow(/model-controlled sandbox/u);
+    expect(runMock).not.toHaveBeenCalled();
+  });
+
+  test('blocks retained PTY input after a privileged transition tombstone', async () => {
+    const session = await new E2BSandboxClient().create(new Manifest());
+    markRemoteSandboxSessionStateUnsafe(session.state);
+
+    await expect(
+      session.writeStdin({ sessionId: 1, chars: 'blocked' }),
+    ).rejects.toThrow(/privileged manifest transition failed/u);
+  });
+
+  test('reuses live ambient mount authority only while values are exact', async () => {
+    const environment = {
+      AWS_ACCESS_KEY_ID: 'access-key',
+      AWS_SECRET_ACCESS_KEY: 'secret-key',
+    };
+    const manifest = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      },
+    }).withInContainerMountBroadCredentialExposureAcknowledged('data');
+    const client = new E2BSandboxClient({ env: environment });
+    const session = await client.create(manifest);
+
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+        clientOptions: {
+          env: {
+            ...environment,
+            AWS_SECRET_ACCESS_KEY: 'rotated-secret',
+          },
+        },
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+        clientOptions: { env: undefined },
+      }),
+    ).resolves.toBe(false);
+  });
+
+  test('rejects live reuse when exact rclone config authority changes', async () => {
+    const environment = { RCLONE_CONFIG: '/run/rclone-a.conf' };
+    const manifest = new Manifest({
+      entries: {
+        data: {
+          type: 's3_mount',
+          bucket: 'agent-logs',
+          mountStrategy: new E2BCloudBucketMountStrategy(),
+        },
+      },
+    }).withInContainerMountBroadCredentialExposureAcknowledged('data');
+    const client = new E2BSandboxClient({ env: environment });
+    const session = await client.create(manifest);
+
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+      }),
+    ).resolves.toBe(true);
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+        clientOptions: { env: { RCLONE_CONFIG: '/run/rclone-b.conf' } },
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      client.canReusePreservedOwnedSession(session.state, {
+        trustedManifest: manifest,
+        clientOptions: { env: undefined },
+      }),
+    ).resolves.toBe(false);
+  });
+
+  test('uses the installed rclone path when E2B PATH excludes it', async () => {
     let rcloneProbeFailures = 0;
     runMock.mockImplementation(async (command: string) => {
       const resolvedPath = resolvedRemotePathFromValidationCommand(command);
@@ -1235,6 +1649,13 @@ describe('E2BSandboxClient', () => {
           stderr: 'rclone missing',
         });
       }
+      if (command === 'uname -m') {
+        return {
+          stdout: 'x86_64\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      }
       return {
         stdout: '',
         stderr: '',
@@ -1245,6 +1666,9 @@ describe('E2BSandboxClient', () => {
 
     await client.create(
       new Manifest({
+        environment: {
+          PATH: '/usr/bin:/bin',
+        },
         entries: {
           data: {
             type: 's3_mount',
@@ -1255,7 +1679,7 @@ describe('E2BSandboxClient', () => {
             mountStrategy: new E2BCloudBucketMountStrategy(),
           },
         },
-      }),
+      }).withInContainerMountCredentialExposureAcknowledged('mounted/logs'),
     );
 
     expect(
@@ -1263,11 +1687,51 @@ describe('E2BSandboxClient', () => {
         String(command).includes('command -v apt-get'),
       ),
     ).toBe(true);
+    const installCommand = runMock.mock.calls
+      .map(([command]) => String(command))
+      .find((command) => command.includes('sha256sum --check --strict -'));
+    expect(installCommand).toContain('rclone-v1.74.4-linux-amd64.zip');
+    expect(installCommand).not.toContain('https://rclone.org/install.sh');
     expect(
       runMock.mock.calls.some(([command]) =>
-        String(command).includes("'rclone' 'mount'"),
+        String(command).includes("'/usr/local/bin/rclone' 'mount'"),
       ),
     ).toBe(true);
+  });
+
+  test('resolves mount credential files without the configured PATH', async () => {
+    const client = new E2BSandboxClient({
+      env: {
+        PATH: '/home/user/model-bin',
+        AWS_WEB_IDENTITY_TOKEN_FILE: '/var/run/secrets/aws/token',
+      },
+    });
+    const session = await client.create(
+      new Manifest().withInContainerMountBroadCredentialExposureAcknowledged(
+        'data',
+      ),
+    );
+    runMock.mockClear();
+
+    await session.materializeEntry({
+      path: 'data',
+      entry: {
+        type: 's3_mount',
+        bucket: 'agent-logs',
+        mountStrategy: new E2BCloudBucketMountStrategy(),
+      },
+    });
+
+    expect(
+      runMock.mock.calls.find(([command]) =>
+        String(command).includes(
+          "/usr/bin/realpath -m -- '/var/run/secrets/aws/token'",
+        ),
+      ),
+    ).toEqual([
+      "PATH=/usr/bin:/bin HOME=/root LD_PRELOAD= LD_LIBRARY_PATH= LD_AUDIT= /usr/bin/realpath -m -- '/var/run/secrets/aws/token'",
+      expect.objectContaining({ envs: {} }),
+    ]);
   });
 
   test('reads images with runAs through remote commands', async () => {
@@ -1282,7 +1746,7 @@ describe('E2BSandboxClient', () => {
         },
       }),
     );
-    const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x00]);
+    const png = ONE_BY_ONE_PNG;
     files.set('/workspace/pixel.png', png);
     runMock.mockClear();
 
@@ -1304,10 +1768,7 @@ describe('E2BSandboxClient', () => {
   test('reads images through the E2B byte file format', async () => {
     const client = new E2BSandboxClient();
     const session = await client.create(new Manifest());
-    const pngHeader = new Uint8Array([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    ]);
-    files.set('/workspace/pixel.png', pngHeader);
+    files.set('/workspace/pixel.png', ONE_BY_ONE_PNG);
     readMock.mockClear();
 
     const image = await session.viewImage({ path: 'pixel.png' });
@@ -1317,7 +1778,7 @@ describe('E2BSandboxClient', () => {
       format: 'bytes',
     });
     expect(payload.mediaType).toBe('image/png');
-    expect([...payload.data]).toEqual([...pngHeader]);
+    expect([...payload.data]).toEqual([...ONE_BY_ONE_PNG]);
   });
 
   test('supports filesystem editor hooks with absolute workspace paths', async () => {

@@ -9,6 +9,7 @@ import {
   shell,
   StaticCompactionPolicy,
 } from '../src/sandbox';
+import { scriptedSandboxSession } from '../src/testing';
 
 describe('Compaction', () => {
   it('uses a static threshold when configured', () => {
@@ -327,6 +328,7 @@ describe('Memory', () => {
       maxRawMemoriesForConsolidation: 256,
       phaseOneModel: 'gpt-5.4-mini',
       phaseTwoModel: 'gpt-5.4',
+      phaseTwoMaxTurns: 500,
     });
     expect(() => memory({ read: false, generate: false })).toThrow(
       'Memory requires at least one of `read` or `generate`.',
@@ -341,6 +343,23 @@ describe('Memory', () => {
     ).toThrow(
       'MemoryGenerateConfig.maxRawMemoriesForConsolidation must be an integer between 1 and 4096.',
     );
+  });
+
+  it.each([undefined, true, {}, { phaseTwoMaxTurns: 2 }])(
+    'normalizes the phase-two turn budget for %j',
+    (generate) => {
+      expect(memory({ generate }).generate?.phaseTwoMaxTurns).toBe(
+        typeof generate === 'object' && 'phaseTwoMaxTurns' in generate
+          ? 2
+          : 500,
+      );
+    },
+  );
+
+  it('keeps memory generation disabled with a configured turn budget', () => {
+    expect(
+      memory({ generate: { enabled: false, phaseTwoMaxTurns: 2 } }).generate,
+    ).toBeNull();
   });
 
   it('rejects known snake_case memory config aliases', () => {
@@ -362,6 +381,10 @@ describe('Memory', () => {
       {
         args: { generate: { phase_one_model_settings: {} } },
         key: 'phase_one_model_settings',
+      },
+      {
+        args: { generate: { phase_two_max_turns: 2 } },
+        key: 'phase_two_max_turns',
       },
       {
         args: { generate: { phase_two_model: 'gpt-5.4' } },
@@ -413,12 +436,14 @@ describe('Memory', () => {
   });
 
   it('renders memory read prompts from the sandbox summary file', async () => {
-    const capability = memory({ generate: false }).bind({
-      state: { manifest: new Manifest() },
-      pathExists: async (path: string) => path === 'memories/memory_summary.md',
-      readFile: async () =>
-        new TextEncoder().encode('Use pnpm for package commands.'),
-    });
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: true },
+      {
+        method: 'readFile',
+        result: new TextEncoder().encode('Use pnpm for package commands.'),
+      },
+    ]);
+    const capability = memory({ generate: false }).bind(session);
 
     const instructions = await capability.instructions(new Manifest());
 
@@ -427,28 +452,24 @@ describe('Memory', () => {
     expect(instructions).toContain(
       'Memory is writable. You are authorized to edit memories/MEMORY.md',
     );
+    session.assertComplete();
   });
 
   it('omits memory read prompts when no summary exists', async () => {
-    const capability = memory({ generate: false }).bind({
-      state: { manifest: new Manifest() },
-      pathExists: async () => false,
-      readFile: async () => {
-        throw new Error('must not be called');
-      },
-    });
+    const session = scriptedSandboxSession([
+      { method: 'pathExists', result: false },
+    ]);
+    const capability = memory({ generate: false }).bind(session);
 
     await expect(capability.instructions(new Manifest())).resolves.toBeNull();
+    session.assertComplete();
   });
 
   it('can read memory summaries through shell-only sessions', async () => {
-    const capability = memory({
-      read: { liveUpdate: false },
-      generate: false,
-    }).bind({
-      state: { manifest: new Manifest() },
-      execCommand: async () =>
-        [
+    const session = scriptedSandboxSession([
+      {
+        method: 'execCommand',
+        result: [
           'Chunk ID: abc123',
           'Wall time: 0.0001 seconds',
           'Process exited with code 0',
@@ -457,7 +478,12 @@ describe('Memory', () => {
           'Remember to run node --test.',
           '__OPENAI_AGENTS_MEMORY_SUMMARY_END__',
         ].join('\n'),
-    });
+      },
+    ]);
+    const capability = memory({
+      read: { liveUpdate: false },
+      generate: false,
+    }).bind(session);
 
     const instructions = await capability.instructions(new Manifest());
 
@@ -465,5 +491,6 @@ describe('Memory', () => {
     expect(instructions).toContain(
       'Never update memories. You can only read them.',
     );
+    session.assertComplete();
   });
 });

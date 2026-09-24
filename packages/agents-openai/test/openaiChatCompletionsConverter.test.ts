@@ -21,6 +21,20 @@ import logger from '../src/logger';
  * shapes expected by OpenAI's Chat Completions API.
  */
 describe('itemsToMessages', () => {
+  test('rejects Responses compaction history before conversion', () => {
+    const compaction: protocol.CompactionItem = {
+      type: 'compaction',
+      id: 'cmp_1',
+      encrypted_content: 'ciphertext',
+    };
+
+    expect(() => itemsToMessages([compaction])).toThrowError(
+      new UserError(
+        'Compaction items are not supported for chat completions. Please use the Responses API when working with compaction.',
+      ),
+    );
+  });
+
   test('converts built-in file_search_call without throwing', () => {
     const items: protocol.ModelItem[] = [
       {
@@ -492,6 +506,119 @@ describe('itemsToMessages', () => {
     ]);
   });
 
+  test.each(['commentary', 'final_answer'] as const)(
+    'warns before dropping unsupported assistant phase "%s"',
+    (phase) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const items: protocol.ModelItem[] = [
+        {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          phase,
+          content: [{ type: 'output_text', text: 'assistant reply' }],
+        },
+      ];
+
+      try {
+        expect(itemsToMessages(items)).toEqual([
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'assistant reply' }],
+          },
+        ]);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Assistant message phase is not supported'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  test('rejects unsupported assistant phases in strict validation mode', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        phase: 'commentary',
+        content: [{ type: 'output_text', text: 'assistant reply' }],
+      },
+    ];
+
+    expect(() =>
+      itemsToMessages(items, { strictFeatureValidation: true }),
+    ).toThrow(UserError);
+    expect(() =>
+      itemsToMessages(items, { strictFeatureValidation: true }),
+    ).toThrow('Use the Responses API to preserve assistant message phases.');
+  });
+
+  test('detects and removes assistant phases stored in legacy providerData', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'assistant reply' }],
+        providerData: { phase: 'commentary', custom: 'keep' },
+      },
+    ];
+
+    try {
+      expect(itemsToMessages(items)).toEqual([
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'assistant reply' }],
+          custom: 'keep',
+        },
+      ]);
+      expect(warnSpy).toHaveBeenCalledOnce();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('rejects invalid assistant phases in Chat Completions conversion', () => {
+    const items = [
+      {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        phase: 'invalid',
+        content: [{ type: 'output_text', text: 'assistant reply' }],
+      },
+    ] as any;
+
+    expect(() => itemsToMessages(items)).toThrow(
+      'Invalid assistant message phase: "invalid". Expected "commentary" or "final_answer".',
+    );
+  });
+
+  test('does not forward assistant-only phase metadata on other message roles', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'message',
+        role: 'system',
+        content: 'instructions',
+        providerData: { phase: 'commentary', custom: 'keep-system' },
+      },
+      {
+        type: 'message',
+        role: 'user',
+        content: 'input',
+        providerData: { phase: 'final_answer', custom: 'keep-user' },
+      },
+    ];
+
+    expect(itemsToMessages(items)).toEqual([
+      { role: 'system', content: 'instructions', custom: 'keep-system' },
+      { role: 'user', content: 'input', custom: 'keep-user' },
+    ]);
+  });
+
   test('handles function call and result path', () => {
     const items: protocol.ModelItem[] = [
       {
@@ -524,6 +651,262 @@ describe('itemsToMessages', () => {
       },
       { role: 'tool', tool_call_id: 'call1', content: 'res' },
     ]);
+  });
+
+  test('converges streamed and non-streamed assistant tool turn ordering', () => {
+    const reasoning = {
+      type: 'reasoning',
+      content: [],
+      rawContent: [{ type: 'reasoning_text', text: 'why' }],
+    } as protocol.ReasoningItem;
+    const assistantMessage = {
+      id: 'msg_1',
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: [
+        {
+          type: 'output_text',
+          text: 'Let me calculate.',
+          providerData: { type: 'ignored', text: 'ignored', textExtra: true },
+        },
+        {
+          type: 'refusal',
+          refusal: 'I cannot explain private reasoning.',
+          providerData: {
+            type: 'ignored',
+            refusal: 'ignored',
+            refusalExtra: true,
+          },
+        },
+        {
+          type: 'audio',
+          audio: 'encoded-audio',
+          providerData: { id: 'audio_1' },
+        },
+      ],
+      providerData: {
+        role: 'tool',
+        content: 'ignored',
+        tool_calls: [{ id: 'ignored' }],
+        audio: { id: 'ignored' },
+        messageExtra: true,
+        sharedExtra: 'message',
+      },
+    } as protocol.AssistantMessageItem;
+    const firstCall = {
+      type: 'function_call',
+      id: '1',
+      callId: 'call1',
+      name: 'first',
+      arguments: '{"value":1}',
+      status: 'completed',
+      providerData: {
+        role: 'tool',
+        content: 'ignored',
+        tool_calls: [{ id: 'ignored' }],
+        audio: { id: 'ignored' },
+        callExtra: true,
+        sharedExtra: 'call',
+      },
+    } as protocol.FunctionCallItem;
+    const secondCall = {
+      type: 'function_call',
+      id: '2',
+      callId: 'call2',
+      name: 'second',
+      arguments: '{"value":2}',
+      status: 'completed',
+    } as protocol.FunctionCallItem;
+    const results: protocol.FunctionCallResultItem[] = [
+      {
+        type: 'function_call_result',
+        id: '3',
+        callId: 'call1',
+        name: 'first',
+        status: 'completed',
+        output: 'one',
+      },
+      {
+        type: 'function_call_result',
+        id: '4',
+        callId: 'call2',
+        name: 'second',
+        status: 'completed',
+        output: 'two',
+      },
+    ];
+
+    const streamed = itemsToMessages([
+      reasoning,
+      firstCall,
+      secondCall,
+      assistantMessage,
+      ...results,
+    ]);
+    const nonStreamed = itemsToMessages([
+      reasoning,
+      assistantMessage,
+      firstCall,
+      secondCall,
+      ...results,
+    ]);
+
+    expect(streamed).toEqual(nonStreamed);
+    expect(streamed).toEqual([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Let me calculate.', textExtra: true },
+          {
+            type: 'refusal',
+            refusal: 'I cannot explain private reasoning.',
+            refusalExtra: true,
+          },
+        ],
+        reasoning: 'why',
+        audio: { id: 'audio_1' },
+        messageExtra: true,
+        tool_calls: [
+          {
+            id: 'call1',
+            type: 'function',
+            function: { name: 'first', arguments: '{"value":1}' },
+            callExtra: true,
+            sharedExtra: 'call',
+          },
+          {
+            id: 'call2',
+            type: 'function',
+            function: { name: 'second', arguments: '{"value":2}' },
+          },
+        ],
+        callExtra: true,
+        sharedExtra: 'call',
+      },
+      { role: 'tool', tool_call_id: 'call1', content: 'one' },
+      { role: 'tool', tool_call_id: 'call2', content: 'two' },
+    ]);
+  });
+
+  test('keeps an assistant message after a completed tool turn separate', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'function_call',
+        id: '1',
+        callId: 'call1',
+        name: 'f',
+        arguments: '{}',
+        status: 'completed',
+      } as protocol.FunctionCallItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Calling the tool.' }],
+      } as protocol.AssistantMessageItem,
+      {
+        type: 'function_call_result',
+        id: '2',
+        callId: 'call1',
+        name: 'f',
+        status: 'completed',
+        output: 'result',
+      } as protocol.FunctionCallResultItem,
+      {
+        id: 'msg_2',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Done.' }],
+      } as protocol.AssistantMessageItem,
+    ];
+
+    expect(itemsToMessages(items)).toEqual([
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Calling the tool.' }],
+        tool_calls: [
+          {
+            id: 'call1',
+            type: 'function',
+            function: { name: 'f', arguments: '{}' },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call1', content: 'result' },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    ]);
+  });
+
+  test('keeps a later reasoning tool turn separate from prior assistant content', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Earlier answer.' }],
+      } as protocol.AssistantMessageItem,
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'new reasoning' }],
+      } as protocol.ReasoningItem,
+      {
+        type: 'function_call',
+        id: '1',
+        callId: 'call1',
+        name: 'f',
+        arguments: '{}',
+        status: 'completed',
+      } as protocol.FunctionCallItem,
+    ];
+
+    expect(itemsToMessages(items)).toEqual([
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Earlier answer.' }],
+      },
+      {
+        role: 'assistant',
+        content: null,
+        reasoning: 'new reasoning',
+        tool_calls: [
+          {
+            id: 'call1',
+            type: 'function',
+            function: { name: 'f', arguments: '{}' },
+          },
+        ],
+      },
+    ]);
+  });
+
+  test('keeps strict assistant phase validation with pending tool calls', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'function_call',
+        id: '1',
+        callId: 'call1',
+        name: 'f',
+        arguments: '{}',
+        status: 'completed',
+      } as protocol.FunctionCallItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        phase: 'commentary',
+        content: [{ type: 'output_text', text: 'Calling the tool.' }],
+      } as protocol.AssistantMessageItem,
+    ];
+
+    expect(() =>
+      itemsToMessages(items, { strictFeatureValidation: true }),
+    ).toThrow('Use the Responses API to preserve assistant message phases.');
   });
 
   test('uses placeholder for empty structured function output by default', () => {
@@ -830,6 +1213,233 @@ describe('itemsToMessages', () => {
     ]);
   });
 
+  test('keeps reasoning on the assistant message it belongs to', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'why' }],
+      } as protocol.ReasoningItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'hello' }],
+      } as protocol.AssistantMessageItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'hello' }],
+        reasoning: 'why',
+      },
+    ]);
+  });
+
+  test('drops an empty reasoning item instead of emitting an empty assistant turn', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [],
+      } as protocol.ReasoningItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'hello' }],
+      } as protocol.AssistantMessageItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'hello' }],
+      },
+    ]);
+  });
+
+  test('keeps reasoning with the tool call message when a tool call follows', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'why' }],
+      } as protocol.ReasoningItem,
+      {
+        type: 'function_call',
+        id: '1',
+        callId: 'call1',
+        name: 'f',
+        arguments: '{}',
+        status: 'completed',
+      } as protocol.FunctionCallItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      {
+        role: 'assistant',
+        content: null,
+        reasoning: 'why',
+        tool_calls: [
+          {
+            id: 'call1',
+            type: 'function',
+            function: { name: 'f', arguments: '{}' },
+          },
+        ],
+      },
+    ]);
+  });
+
+  test('does not attach reasoning to a following user message', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'why' }],
+      } as protocol.ReasoningItem,
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'hi' }],
+      } as protocol.UserMessageItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      { role: 'assistant', content: null, reasoning: 'why' },
+      { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    ]);
+  });
+
+  test('does not steal reasoning from a previous assistant message', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'first' }],
+      } as protocol.ReasoningItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'one' }],
+      } as protocol.AssistantMessageItem,
+      {
+        id: 'msg_2',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'two' }],
+      } as protocol.AssistantMessageItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'one' }],
+        reasoning: 'first',
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'two' }] },
+    ]);
+  });
+
+  test('does not carry reasoning across an unknown provider item', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: 'why' }],
+      } as protocol.ReasoningItem,
+      {
+        type: 'unknown',
+        providerData: { role: 'assistant', content: 'provider specific' },
+      } as unknown as protocol.ModelItem,
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'hello' }],
+      } as protocol.AssistantMessageItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs).toEqual([
+      { role: 'assistant', content: null, reasoning: 'why' },
+      { role: 'assistant', content: 'provider specific' },
+      { role: 'assistant', content: [{ type: 'text', text: 'hello' }] },
+    ]);
+  });
+
+  test('keeps an unknown provider item in history order', () => {
+    const items: protocol.ModelItem[] = [
+      {
+        type: 'function_call',
+        id: '1',
+        callId: 'call1',
+        name: 'f',
+        arguments: '{}',
+        status: 'completed',
+      } as protocol.FunctionCallItem,
+      {
+        type: 'unknown',
+        providerData: { role: 'assistant', content: 'provider specific' },
+      } as unknown as protocol.ModelItem,
+    ];
+    const msgs = itemsToMessages(items);
+    expect(msgs.map((m) => (m as any).content)).toEqual([
+      null,
+      'provider specific',
+    ]);
+  });
+
+  test('does not accumulate contentless assistant messages across turns', () => {
+    // Replayed history from a provider that returns reasoning on the assistant
+    // message grows by one reasoning item per turn. Each one used to add its own
+    // assistant message with no content and no tool calls.
+    const items: protocol.ModelItem[] = [];
+    for (const turn of [1, 2, 3, 4, 5]) {
+      items.push({
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: `question ${turn}` }],
+      } as protocol.UserMessageItem);
+      items.push({
+        type: 'reasoning',
+        content: [],
+        rawContent: [{ type: 'reasoning_text', text: `reasoning ${turn}` }],
+      } as protocol.ReasoningItem);
+      items.push({
+        id: `msg_${turn}`,
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: `answer ${turn}` }],
+      } as protocol.AssistantMessageItem);
+    }
+
+    const msgs = itemsToMessages(items);
+    const assistantMessages = msgs.filter((m) => m.role === 'assistant');
+
+    expect(assistantMessages).toHaveLength(5);
+    expect(
+      assistantMessages.filter(
+        (m) => m.content === null && !(m as any).tool_calls,
+      ),
+    ).toHaveLength(0);
+    expect(assistantMessages.map((m) => (m as any).reasoning)).toEqual([
+      'reasoning 1',
+      'reasoning 2',
+      'reasoning 3',
+      'reasoning 4',
+      'reasoning 5',
+    ]);
+  });
+
   test('propagates providerData from function_call to assistant message', () => {
     const items: protocol.ModelItem[] = [
       {
@@ -1001,6 +1611,20 @@ describe('itemsToMessages', () => {
 });
 
 describe('tool helpers', () => {
+  test('itemsToMessages rejects Programmatic Tool Calling history', () => {
+    expect(() =>
+      itemsToMessages([
+        {
+          type: 'program',
+          id: 'prog_1',
+          callId: 'call_prog_1',
+          code: 'text("ok")',
+          fingerprint: 'fp_1',
+        },
+      ]),
+    ).toThrow(/Programmatic Tool Calling history is not supported/);
+  });
+
   test('toolToOpenAI rejects non-function tools', () => {
     const tool: SerializedTool = { type: 'builtin' } as any;
     expect(() => toolToOpenAI(tool)).toThrow();

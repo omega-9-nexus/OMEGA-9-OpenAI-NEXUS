@@ -4,8 +4,8 @@ import {
   run,
   withTrace,
 } from '@openai/agents';
-import { fetchImageData } from './tools';
-import { FileSession } from './sessions';
+import { fetchImageData } from './tools.ts';
+import { FileSession } from './sessions/index.ts';
 
 async function main() {
   const session = new OpenAIResponsesCompactionSession({
@@ -75,7 +75,7 @@ async function main() {
     }
 
     const compactedHistory = await session.getItems();
-    console.log('\nHitory including both compaction and newer items:');
+    console.log('\nHistory including both compaction and newer items:');
     for (const item of compactedHistory) {
       console.log(`- ${item.type}`);
     }

@@ -10,6 +10,7 @@ import runningAgentsExceptionExample from '../../../../../examples/docs/running-
 import chatLoopExample from '../../../../../examples/docs/running-agents/chatLoop.ts?raw';
 import conversationIdExample from '../../../../../examples/docs/running-agents/conversationId.ts?raw';
 import previousResponseIdExample from '../../../../../examples/docs/running-agents/previousResponseId.ts?raw';
+import modelInputIdentityExample from '../../../../../examples/docs/running-agents/modelInputIdentity.ts?raw';
 
 Agents do nothing by themselves – you **run** them with the `Runner` class or the `run()` utility.
 
@@ -68,17 +69,18 @@ The additional options are:
 | `callModelInputFilter` | – | Hook to edit the model input (items + optional instructions) just before calling the model. See [Call model input filter](#call-model-input-filter). |
 | `toolErrorFormatter` | – | Hook to customize tool error messages returned to the model. See [Tool error formatter](#tool-error-formatter). |
 | `reasoningItemIdPolicy` | – | Controls whether reasoning-item `id`s are preserved or omitted when prior run items are turned back into model input. See [Reasoning item ID policy](#reasoning-item-id-policy). |
-| `tracing` | – | Per-run tracing configuration overrides (for example, export API key). |
+| `tracing` | – | Per-run tracing configuration overrides. Set `includeTaskAndTurnSpans: false` to omit the default task/turn span hierarchy. |
 | `sandbox` | – | Sandbox client, live session, session state, snapshot, manifest override, or concurrency limits for `SandboxAgent` runs. See [Sandbox agents](/openai-agents-js/guides/sandbox-agents/concepts). |
 | `toolExecution` | – | SDK-side execution settings for local tool calls. Use `toolExecution.maxFunctionToolConcurrency` to limit how many function tools run at once, and `toolExecution.preApprovalInputGuardrails` to run function-tool input guardrails before pending approval requests. |
 | `toolNotFoundBehavior` | `'raise_error'` | Controls unresolved function tool calls emitted by the model. Use `'return_error_to_model'` to return a model-visible tool error and continue the run. |
+| `toolNameCollisionPolicy` | `'warn'` | Controls collisions between enabled function-tool and handoff names. Use `'error'` to fail before the model request instead of warning and exposing only the current dispatch winner. |
 | `errorHandlers` | – | Handlers for supported runtime errors. See [Error handlers](#error-handlers). |
 | `conversationId` | – | Reuse a server-side conversation (OpenAI Responses API + Conversations API only). |
 | `previousResponseId` | – | Continue from the previous Responses API call without creating a conversation (OpenAI Responses API only). |
 
 ### Streaming
 
-Streaming allows you to additionally receive streaming events as the LLM runs. Once the stream is started, the `StreamedRunResult` will contain the complete information about the run, including all the new outputs produced. You can iterate over the streaming events using a `for await` loop. Read more in the [streaming guide](/openai-agents-js/guides/streaming).
+Streaming additionally exposes events while the LLM runs. A `StreamedRunResult` accumulates information as the run proceeds. After the result's `completed` promise resolves, the result's summary properties include all newly produced outputs. You can iterate over the streaming events using a `for await` loop. Read more in the [streaming guide](/openai-agents-js/guides/streaming).
 
 ### Run config
 
@@ -97,7 +99,7 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 | `workflowName` | `string` | Appears in the Traces dashboard – helps group related runs. |
 | `traceId` / `groupId` | `string` | Manually specify the trace or group ID instead of letting the SDK generate one. |
 | `traceMetadata` | `Record<string, string>` | Arbitrary metadata to attach to every span. |
-| `tracing` | `TracingConfig` | Per-run tracing overrides (for example, export API key). |
+| `tracing` | `TracingConfig` | Runner-level tracing defaults, including the export API key and `includeTaskAndTurnSpans`. Individual run options can override these values. |
 | `sessionInputCallback` | `SessionInputCallback` | Default history merge strategy for all runs on this runner. |
 | `callModelInputFilter` | `CallModelInputFilter` | Global hook to edit model inputs before each model call. |
 | `toolErrorFormatter` | `ToolErrorFormatter` | Global hook to customize tool error messages returned to the model. |
@@ -105,10 +107,13 @@ If you are creating your own `Runner` instance, you can pass in a `RunConfig` ob
 | `sandbox` | `SandboxRunConfig` | Default sandbox runtime configuration for `SandboxAgent` runs. |
 | `toolExecution` | `ToolExecutionConfig` | Default SDK-side execution settings for local tool calls. `maxFunctionToolConcurrency` caps local function tool concurrency for each turn; unset or `null` starts all function tool calls emitted in a turn. `preApprovalInputGuardrails` opts in to running function-tool input guardrails before pending approval requests. |
 | `toolNotFoundBehavior` | `ToolNotFoundBehavior` | Default behavior for unresolved function tool calls. `'raise_error'` raises `ModelBehaviorError`; `'return_error_to_model'` returns a model-visible tool error and lets the run continue. |
+| `toolNameCollisionPolicy` | `ToolNameCollisionPolicy` | Default collision policy for enabled function-tool and handoff names. `'warn'` logs and exposes the current dispatch winner; `'error'` raises `UserError` before the model is called. |
 
 `toolExecution.maxFunctionToolConcurrency` must be an integer greater than or equal to `1`. This setting only limits SDK-side execution of local function tools. It does not change provider-side `modelSettings.parallelToolCalls`.
 
 `toolExecution.preApprovalInputGuardrails` is disabled by default. When set to `true`, local function tools that require approval run their input guardrails before the SDK records a pending approval interruption. If the guardrail returns `rejectContent`, the SDK sends that rejection message back as the tool output instead of asking for approval. If the guardrail allows the call, the approval request is still raised, and the same input guardrails run again immediately before tool execution after the approval is resolved.
+
+`toolNameCollisionPolicy` only controls collisions between enabled function tools and handoffs. Existing strict validation for namespaced tools, deferred tools, and duplicate local MCP tool names is unchanged.
 
 ## State and conversation management
 
@@ -178,6 +183,16 @@ Set it per run in `runner.run(..., { callModelInputFilter })` or as a default in
 The return value must be a `ModelInputData` object: `{ input: AgentInputItem[], instructions? }`. The `input` field is required and must be an array. Returning any other shape throws a `UserError`.
 
 The SDK clones the prepared turn input before invoking the filter. If you are also using a `session`, the filtered clones are what get persisted, so redaction or truncation applied here is reflected in stored session history as well.
+
+If a filter relies on object identity to memoize work across repeated model calls, set `preserveInputIdentity = true` on the filter. The SDK then preserves each SDK-prepared item's identity while that item remains in the prepared input, although the array passed to each filter invocation is new. This option does not preserve the identity of caller-owned objects originally passed to `run()`.
+
+<Code
+  lang="typescript"
+  code={modelInputIdentityExample}
+  title="Preserve prepared input item identity"
+/>
+
+This mode is opt-in because the SDK does not freeze the prepared items or their nested values. The filter and every helper that the filter calls must treat the items as immutable and return replacement values instead of mutating them. The model request and session input remain detached copies after the filter returns.
 
 With `conversationId` or `previousResponseId`, the hook runs on the prepared payload for the next Responses API call. Prior server-managed context is recovered by the API, so the filtered array for that call may already represent only the new turn delta rather than a full replay of earlier history. If you need to change how stored history and the current turn are merged before this final filter step, use `sessionInputCallback`.
 
@@ -257,6 +272,7 @@ The SDK throws a small set of errors you can catch:
 - [`MaxTurnsExceededError`](/openai-agents-js/openai/agents-core/classes/maxturnsexceedederror) – `maxTurns` reached.
 - [`ModelBehaviorError`](/openai-agents-js/openai/agents-core/classes/modelbehaviorerror) – model produced invalid output (e.g. malformed JSON, unknown tool).
 - [`ModelRefusalError`](/openai-agents-js/openai/agents-core/classes/modelrefusalerror) – model refused to produce the requested output.
+- [`ModelTimeoutError`](/openai-agents-js/openai/agents-core/classes/modeltimeouterror) – a timed-out model request attempt remained the final failure after retry processing.
 - [`InputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/inputguardrailtripwiretriggered) / [`OutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/outputguardrailtripwiretriggered) – guardrail violations.
 - [`ToolInputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/toolinputguardrailtripwiretriggered) / [`ToolOutputGuardrailTripwireTriggered`](/openai-agents-js/openai/agents-core/classes/tooloutputguardrailtripwiretriggered) – tool guardrail violations.
 - [`GuardrailExecutionError`](/openai-agents-js/openai/agents-core/classes/guardrailexecutionerror) – guardrails failed to complete.

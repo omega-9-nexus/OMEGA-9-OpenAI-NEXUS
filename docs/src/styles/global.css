@@ -248,6 +248,31 @@
       white-space: nowrap;
     }
 
+    @media (min-width: 50rem) {
+      &:has(> .openai-hero) > table:first-of-type {
+        display: table;
+        table-layout: fixed;
+        width: 100%;
+
+        :is(th, td):nth-child(1) {
+          width: 28%;
+        }
+
+        :is(th, td):nth-child(2) {
+          width: 30%;
+        }
+
+        :is(th, td):nth-child(3) {
+          width: 42%;
+        }
+
+        td code {
+          overflow-wrap: anywhere;
+          white-space: normal;
+        }
+      }
+    }
+
     th:not(:where(.not-content *)) {
       text-transform: uppercase;
       font-size: var(--sl-text-2xs) !important;
@@ -307,6 +332,37 @@
   .right-sidebar-panel {
     /* padding-top: var(--sl-content-pad-x) !important; */
     padding-top: 2.5rem !important;
+  }
+
+  @media (min-width: 72rem) {
+    /* Keep the article space used before Starlight added a full-width TOC minimum. */
+    [data-has-sidebar][data-has-toc] .right-sidebar-container {
+      flex-shrink: 0;
+      width: max(
+        10rem,
+        calc(
+          var(--sl-sidebar-width) +
+            (100% - var(--sl-content-width) - var(--sl-sidebar-width)) / 2
+        )
+      );
+    }
+
+    [data-has-sidebar][data-has-toc] .main-pane {
+      flex: 1;
+      min-width: 0;
+    }
+
+    /* Let TOC links wrap inside the space remaining beside the article. */
+    [data-has-sidebar][data-has-toc] .right-sidebar {
+      position: sticky;
+      top: var(--sl-nav-height);
+      padding-top: 0;
+      height: calc(100vh - var(--sl-nav-height));
+    }
+
+    [data-has-sidebar][data-has-toc] .right-sidebar-panel .sl-container {
+      width: 100%;
+    }
   }
 
   starlight-toc {

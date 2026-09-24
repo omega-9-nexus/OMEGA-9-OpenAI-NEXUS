@@ -18,6 +18,10 @@ import type { Tool } from '../tool';
 import type { AgentInputItem, UnknownContext } from '../types';
 import type * as protocol from '../types/protocol';
 import type { ModelInputData } from './conversation';
+import type { Span } from '../tracing/spans';
+import type { Trace } from '../tracing/traces';
+import type { ToolNameCollisionPolicy } from './runConfig';
+import { getMcpToolBinding, type FunctionToolRecipient } from '../toolIdentity';
 
 export type ToolRunHandoff = {
   toolCall: protocol.FunctionCallItem;
@@ -27,11 +31,47 @@ export type ToolRunHandoff = {
 export type ToolRunFunction<TContext = UnknownContext> = {
   toolCall: protocol.FunctionCallItem;
   tool: FunctionTool<TContext>;
+  /** @internal Original recipient, retained independently of the current callable. */
+  mcpToolBinding?: FunctionToolRecipient;
+  /** @internal Exact prepared function-tool snapshot used to resolve this call. */
+  availableFunctionTools?: FunctionTool<TContext>[];
+  /** @internal Preserve a trusted runtime-loaded handler during sandbox tool rebinding. */
+  preserveToolOnExecutionRehydration?: boolean;
 };
+
+/** @internal */
+export function createToolRunFunction<TContext>(args: {
+  toolCall: protocol.FunctionCallItem;
+  tool: FunctionTool<TContext>;
+  availableFunctionTools: FunctionTool<TContext>[];
+  preserveToolOnExecutionRehydration?: boolean;
+  mcpToolBinding?: FunctionToolRecipient;
+}): ToolRunFunction<TContext> {
+  const toolRun: ToolRunFunction<TContext> = {
+    toolCall: args.toolCall,
+    tool: args.tool,
+    mcpToolBinding:
+      args.mcpToolBinding === undefined
+        ? getMcpToolBinding(args.tool)
+        : args.mcpToolBinding,
+  };
+  Object.defineProperty(toolRun, 'availableFunctionTools', {
+    value: args.availableFunctionTools,
+    enumerable: false,
+  });
+  if (args.preserveToolOnExecutionRehydration) {
+    Object.defineProperty(toolRun, 'preserveToolOnExecutionRehydration', {
+      value: true,
+      enumerable: false,
+    });
+  }
+  return toolRun;
+}
 
 export type ToolRunFunctionNotFound = {
   toolCall: protocol.FunctionCallItem;
   toolName: string;
+  reason?: 'not_loaded';
 };
 
 export type ToolRunComputer = {
@@ -79,14 +119,22 @@ export type PreparedModelCall<TContext = UnknownContext> =
   AgentArtifacts<TContext> & {
     model: Model;
     explicitlyModelSet: boolean;
-    modelRequestInternal: { reasoningEffortImplicit: boolean };
+    modelRequestInternal: {
+      reasoningEffortImplicit: boolean;
+      tracingParent?: Span<any> | Trace;
+      toolNameCollisionPolicy: ToolNameCollisionPolicy;
+    };
     modelSettings: ModelSettings;
     modelInput: ModelInputData;
     prompt?: Prompt;
+    allowPromptSuppliedTools: boolean;
     previousResponseId?: string;
     conversationId?: string;
     sourceItems: (AgentInputItem | undefined)[];
+    persistedItems: AgentInputItem[];
+    sourceMatchKinds: Array<'identity' | 'content' | 'fallback' | 'injected'>;
     filterApplied: boolean;
+    preserveInputIdentity: boolean;
     turnInput: AgentInputItem[];
   };
 

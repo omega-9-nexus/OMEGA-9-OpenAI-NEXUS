@@ -1,14 +1,26 @@
 import { getClientToolSearchExecutor } from '@openai/agents-core';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import {
   codeInterpreterTool,
   fileSearchTool,
   imageGenerationTool,
+  programmaticToolCallingTool,
   toolSearchTool,
+  type ProgrammaticToolCallingTool,
   webSearchTool,
 } from '../src/tools';
 
 describe('Tool', () => {
+  it('programmaticToolCallingTool', () => {
+    const tool = programmaticToolCallingTool();
+    expectTypeOf(tool).toEqualTypeOf<ProgrammaticToolCallingTool>();
+    expect(tool).toEqual({
+      type: 'hosted_tool',
+      name: 'programmatic_tool_calling',
+      providerData: { type: 'programmatic_tool_calling' },
+    });
+  });
+
   it('webSearchTool', () => {
     const t = webSearchTool({
       userLocation: { type: 'approximate', city: 'Tokyo' },
@@ -32,6 +44,24 @@ describe('Tool', () => {
         external_web_access: false,
       },
     });
+  });
+
+  it('webSearchTool leaves image options absent by default', () => {
+    const tool = webSearchTool();
+    expect(tool.providerData).not.toHaveProperty('search_content_types');
+    expect(tool.providerData).not.toHaveProperty('image_settings');
+  });
+
+  it('webSearchTool maps image settings to provider data', () => {
+    const tool = webSearchTool({
+      searchContentTypes: ['text', 'image'],
+      imageSettings: { maxResults: 3, caption: false },
+    });
+    expect(tool.providerData).toMatchObject({
+      search_content_types: ['text', 'image'],
+      image_settings: { max_results: 3, caption: false },
+    });
+    expect(tool.providerData?.image_settings).not.toHaveProperty('maxResults');
   });
 
   it('fileSearchTool', () => {
@@ -58,6 +88,25 @@ describe('Tool', () => {
         include_outputs: true,
       },
     });
+  });
+
+  it('codeInterpreterTool preserves allowed callers', () => {
+    expect(
+      codeInterpreterTool({ allowedCallers: ['programmatic'] }),
+    ).toMatchObject({
+      providerData: { allowed_callers: ['programmatic'] },
+    });
+  });
+
+  it('codeInterpreterTool rejects invalid allowed callers', () => {
+    expect(() => codeInterpreterTool({ allowedCallers: [] as any })).toThrow(
+      /must contain at least one caller/,
+    );
+    expect(() =>
+      codeInterpreterTool({
+        allowedCallers: ['programmatic', 'programmatic'] as any,
+      }),
+    ).toThrow(/must not contain duplicate callers/);
   });
 
   it('imageGenerationTool with gpt-image-1', () => {
@@ -94,6 +143,20 @@ describe('Tool', () => {
     expect(t.name).toBe('image_generation');
     expect(t.providerData!.type).toBe('image_generation');
     expect(t.providerData!.model).toBeUndefined();
+  });
+
+  it.each(['generate', 'edit', 'auto'] as const)(
+    'imageGenerationTool preserves action %s',
+    (action) => {
+      expect(imageGenerationTool({ action }).providerData?.action).toBe(action);
+    },
+  );
+
+  it('imageGenerationTool leaves action undefined by default', () => {
+    expect(imageGenerationTool().providerData?.action).toBeUndefined();
+    expectTypeOf<
+      NonNullable<Parameters<typeof imageGenerationTool>[0]>['action']
+    >().toEqualTypeOf<'generate' | 'edit' | 'auto' | undefined>();
   });
 
   it('toolSearchTool', () => {

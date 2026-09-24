@@ -1,6 +1,10 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
   Agent,
+  MemorySession,
+  Runner,
+  hostedMcpTool,
+  toolSearchTool,
   RunItemStreamEvent,
   RunRawModelStreamEvent,
   RunMessageOutputItem,
@@ -13,6 +17,7 @@ import {
 } from '@openai/agents';
 import type { RunStreamEvent } from '@openai/agents';
 import type { UIMessageChunk } from 'ai';
+import { ScriptedModel, assistantMessage } from '@openai/agents-core/testing';
 import {
   createAiSdkUiMessageStream,
   createAiSdkUiMessageStreamResponse,
@@ -243,8 +248,7 @@ describe('createAiSdkUiMessageStreamResponse', () => {
     ]);
 
     const textStart = chunks.find((chunk) => chunk.type === 'text-start') as
-      | { id: string }
-      | undefined;
+      { id: string } | undefined;
     const textEnd = chunks.find((chunk) => chunk.type === 'text-end');
     const textDelta = chunks.find((chunk) => chunk.type === 'text-delta');
     const textStartId = textStart?.id;
@@ -278,6 +282,57 @@ describe('createAiSdkUiMessageStreamResponse', () => {
       (chunk) => chunk.type === 'reasoning-delta',
     );
     expect(reasoningDelta).toMatchObject({ delta: 'Reasoning summary' });
+  });
+
+  test('maps Programmatic Tool Calling to one tool lifecycle', async () => {
+    const agent = new Agent({ name: 'Test Agent' });
+    const programCall = new RunToolCallItem(
+      {
+        type: 'program',
+        callId: 'call-program-1',
+        code: 'text("done")',
+        fingerprint: 'program-fingerprint',
+      },
+      agent,
+    );
+    const programOutput = new RunToolCallOutputItem(
+      {
+        type: 'program_output',
+        callId: 'call-program-1',
+        output: 'done',
+        status: 'completed',
+      },
+      agent,
+      'done',
+    );
+    const events = (async function* () {
+      yield new RunItemStreamEvent('tool_called', programCall);
+      yield new RunItemStreamEvent('tool_output', programOutput);
+    })();
+
+    const chunks = await readUiMessageChunks(
+      createAiSdkUiMessageStreamResponse(events),
+    );
+    const programInputIndex = chunks.findIndex(
+      (chunk) => chunk.type === 'tool-input-available',
+    );
+    const programOutputIndex = chunks.findIndex(
+      (chunk) => chunk.type === 'tool-output-available',
+    );
+
+    expect(programInputIndex).toBeGreaterThan(-1);
+    expect(programOutputIndex).toBeGreaterThan(programInputIndex);
+    expect(chunks[programInputIndex]).toMatchObject({
+      toolCallId: 'call-program-1',
+      toolName: 'programmatic_tool_calling',
+      input: { code: 'text("done")' },
+      dynamic: true,
+    });
+    expect(chunks[programOutputIndex]).toMatchObject({
+      toolCallId: 'call-program-1',
+      output: 'done',
+      dynamic: true,
+    });
   });
 
   test('emits finish after run-item events when response_done arrives early', async () => {
@@ -420,6 +475,110 @@ describe('createAiSdkUiMessageStreamResponse', () => {
       dynamic: true,
     });
   });
+
+  test.each([false, true])(
+    'redacts MCP configuration from browser output without changing replay (custom: %s)',
+    async (custom) => {
+      const authorization = 'synthetic-mcp-token';
+      const headers = {
+        'X-Api-Key': 'synthetic-mcp-header',
+        'X-Api-Version': '2026-01',
+      };
+      const mcp = hostedMcpTool({
+        serverLabel: 'private_server',
+        serverUrl: 'https://mcp.example.test',
+        serverDescription: 'Private records.',
+        authorization,
+        headers,
+        deferLoading: true,
+      });
+      const discover = vi.fn(async () => [mcp]);
+      const search = toolSearchTool({
+        execution: 'client',
+        ...(custom ? { execute: discover } : {}),
+      });
+      const model = new ScriptedModel([
+        [
+          {
+            type: 'tool_search_call',
+            execution: 'client',
+            callId: 'discover-private-server',
+            arguments: { paths: ['private_server'] },
+          },
+        ],
+        [assistantMessage('DONE')],
+        [assistantMessage('DONE')],
+        [assistantMessage('DONE')],
+        [assistantMessage('DONE')],
+      ]);
+      const agent = new Agent({
+        name: 'McpSearchAgent',
+        model,
+        tools: custom ? [search] : [search, mcp],
+      });
+      const runner = new Runner({ tracingDisabled: true });
+      const session = new MemorySession();
+      const result = await runner.run(agent, 'find records', {
+        stream: true,
+        session,
+      });
+      const chunks = await readUiMessageChunks(
+        createAiSdkUiMessageStreamResponse(result),
+      );
+      await result.completed;
+      expect(result.finalOutput).toBe('DONE');
+      const serializedChunks = JSON.stringify(chunks);
+      expect(serializedChunks).not.toContain(authorization);
+      for (const value of Object.values(headers)) {
+        expect(serializedChunks).not.toContain(value);
+      }
+      expect(chunks).toContainEqual({
+        type: 'tool-output-available',
+        toolCallId: 'discover-private-server',
+        output: [
+          {
+            type: 'mcp',
+            server_label: 'private_server',
+            server_url: 'https://mcp.example.test',
+            server_description: 'Private records.',
+            require_approval: 'never',
+            defer_loading: true,
+          },
+        ],
+        dynamic: true,
+      });
+      const history = result.history;
+      const searchOutput = history.find(
+        (item) => item.type === 'tool_search_output',
+      );
+      expect(searchOutput).toMatchObject({
+        tools: [{ authorization, headers }],
+      });
+      expect(await session.getItems()).toContainEqual(searchOutput);
+      expect(mcp.providerData).toMatchObject({ authorization, headers });
+      expect(model.calls[1].request.tools).toContainEqual(
+        expect.objectContaining({
+          providerData: expect.objectContaining({ authorization, headers }),
+        }),
+      );
+
+      // Continue with the original Agent, including callback-only discovery.
+      await runner.run(agent, history);
+      await runner.run(agent, JSON.parse(JSON.stringify(history)));
+      await runner.run(agent, 'continue', { session });
+      expect(discover).toHaveBeenCalledTimes(custom ? 1 : 0);
+      for (const call of model.calls.slice(2)) {
+        expect(call.request.input).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: 'tool_search_output',
+              tools: [expect.objectContaining({ authorization, headers })],
+            }),
+          ]),
+        );
+      }
+    },
+  );
 
   test('preserves namespaced tool names and emits tool_search events', async () => {
     const agent = new Agent({ name: 'Test Agent' });
@@ -1053,6 +1212,7 @@ describe('createAiSdkUiMessageStreamResponse', () => {
 
     const messageOutput = new RunMessageOutputItem(
       {
+        id: 'message-1',
         type: 'message',
         role: 'assistant',
         status: 'completed',
@@ -1066,6 +1226,7 @@ describe('createAiSdkUiMessageStreamResponse', () => {
       yield new RunRawModelStreamEvent({
         type: 'output_text_delta',
         delta: 'Hello again',
+        itemId: 'message-1',
       });
       yield new RunRawModelStreamEvent({
         type: 'response_done',
@@ -1087,7 +1248,55 @@ describe('createAiSdkUiMessageStreamResponse', () => {
     const deltas = chunks.filter((chunk) => chunk.type === 'text-delta');
 
     expect(deltas).toHaveLength(1);
-    expect(deltas[0]).toMatchObject({ delta: 'Hello again' });
+    expect(deltas[0]).toMatchObject({
+      id: 'message-1',
+      delta: 'Hello again',
+    });
+  });
+
+  test('emits a completed message with a different item ID', async () => {
+    const agent = new Agent({ name: 'Test Agent' });
+    const messageOutput = new RunMessageOutputItem(
+      {
+        id: 'message-2',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'Separate message' }],
+      },
+      agent,
+    );
+
+    const events = (async function* () {
+      yield new RunRawModelStreamEvent({ type: 'response_started' });
+      yield new RunRawModelStreamEvent({
+        type: 'output_text_delta',
+        delta: 'Streamed message',
+        itemId: 'message-1',
+      });
+      yield new RunRawModelStreamEvent({
+        type: 'response_done',
+        response: {
+          id: 'resp-distinct',
+          usage: {
+            inputTokens: 1,
+            outputTokens: 2,
+            totalTokens: 3,
+          },
+          output: [{ type: 'unknown' }],
+        },
+      });
+      yield new RunItemStreamEvent('message_output_created', messageOutput);
+    })();
+
+    const response = createAiSdkUiMessageStreamResponse(events);
+    const chunks = await readUiMessageChunks(response);
+    const deltas = chunks.filter((chunk) => chunk.type === 'text-delta');
+
+    expect(deltas).toEqual([
+      { type: 'text-delta', id: 'message-1', delta: 'Streamed message' },
+      { type: 'text-delta', id: 'message-2', delta: 'Separate message' },
+    ]);
   });
 
   test('falls back for invalid JSON arguments and maps non-function tool inputs', async () => {

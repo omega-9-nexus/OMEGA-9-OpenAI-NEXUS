@@ -26,7 +26,7 @@ import turnDetectionExample from '../../../../../../examples/docs/voice-agents/t
 
 Choose your architecture early:
 
-- `OpenAIRealtimeWebRTC` is the simplest browser path and handles audio input/output for you.
+- `OpenAIRealtimeWebRTC` is the simplest browser path and handles audio input/output for you. Its built-in connection also uses a data channel for Realtime events. If the browser should carry only audio while an application server owns Realtime events, tools, and business logic, see [Browser audio with server-side controls](/openai-agents-js/guides/voice-agents/transport#browser-audio-with-server-side-controls).
 - `OpenAIRealtimeWebSocket` gives you more control, but you must manage audio capture and playback yourself.
 - Function tools run wherever the `RealtimeSession` runs. If the session runs in the browser, the tool runs in the browser too.
 - Realtime handoffs keep the same live session model. Voice changes only work before the session has produced audio output. If you need a different backend model, delegate through a tool instead of a handoff.
@@ -45,7 +45,7 @@ When the underlying transport supports it, `session.muted` reports the current m
 
 ### Session configuration
 
-Configure the session itself when you create [`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/), usually through the `model` option and the `config` object. `connect(...)` is for connection-time concerns such as credentials, endpoint URL, and SIP call attachment rather than arbitrary session fields.
+Configure the session itself when you create [`RealtimeSession`](/openai-agents-js/openai/agents-realtime/classes/realtimesession/), usually through the `model` option and the `config` object. `connect(...)` is for connection-time concerns such as credentials, endpoint URL, and existing Realtime call attachment rather than arbitrary session fields.
 
 <Code lang="typescript" code={configureSessionExample} />
 
@@ -54,6 +54,8 @@ Under the hood, the SDK normalizes this configuration into the Realtime [`sessio
 Prefer the newer SDK config shape with `outputModalities`, `audio.input`, and `audio.output`. Older SDK aliases such as `modalities`, `inputAudioFormat`, `outputAudioFormat`, `inputAudioTranscription`, and `turnDetection` are still normalized for backwards compatibility, but new code should use the nested `audio` structure shown here.
 
 For reasoning-capable Realtime models such as `gpt-realtime-2.1`, set `reasoning.effort` on the session config. Higher reasoning effort can increase latency and token usage. You can also set `parallelToolCalls` when you want to control whether the model may call multiple tools in parallel.
+
+For input transcription, `audio.input.transcription` accepts the GA transcription models and their context options. Use `gpt-live-transcribe` for low-latency streaming transcription; its `delay` setting trades faster partial transcripts against final transcript quality. Both `gpt-live-transcribe` and `gpt-transcribe` accept a free-form `prompt`, literal `keywords`, and a `languages` array. These models use `languages`; older transcription models that accept one language hint continue to use the singular `language` field. See the official [transcription context guidance](https://developers.openai.com/api/docs/guides/transcription/#improve-transcription-quality) and [Realtime transcription guide](https://developers.openai.com/api/docs/guides/realtime-transcription/) for model-specific workflows.
 
 For speech-to-speech sessions, the usual choice is `outputModalities: ['audio']`, which gives you audio output plus transcripts. Switch to `['text']` only when you want text-only responses.
 
@@ -82,7 +84,7 @@ Additional `RealtimeSession` options you can set at construction time:
 | `apiKey` | `string \| (() => string \| Promise<string>)` | API key (or lazy loader) used for this connection. |
 | `model` | `OpenAIRealtimeModels \| string` | Present in the transport-level options type. For `RealtimeSession`, set the model in the constructor; raw transports can also use a model at connect time. |
 | `url` | `string` | Optional custom Realtime endpoint URL. |
-| `callId` | `string` | Attach to an existing SIP-initiated call/session. |
+| `callId` | `string` | Attach the WebSocket transport as a sideband connection to an existing Realtime call, including calls established with WebRTC or SIP. |
 
 ### Conversation lifecycle
 
@@ -97,7 +99,7 @@ The underlying API behavior still matters:
 
 At the SDK layer, `await session.connect()` means "the transport is ready enough to start the conversation", but the exact point differs by transport:
 
-- In the default browser WebRTC transport, the SDK sends the initial `session.update` as soon as the data channel opens and tries to wait for the corresponding `session.updated` event before resolving `connect()`. This is there to avoid audio reaching the server before your instructions, tools, and modalities are applied. If that acknowledgement never arrives, `connect()` falls back to resolving after a short timeout.
+- In the default browser WebRTC transport, the SDK sends the initial `session.update` as soon as the data channel opens and tries to wait for the corresponding `session.updated` event before resolving `connect()`. The WebRTC transport waits for this acknowledgement to avoid audio reaching the server before your instructions, tools, and modalities are applied. If that acknowledgement never arrives, `connect()` falls back to resolving after a short timeout.
 - In the default server-side WebSocket transport, `connect()` resolves once the socket is open and the initial config has been sent. The matching `session.updated` event can therefore arrive after `connect()` has already resolved.
 
 If you need the raw event model, read the official [Realtime conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations/) alongside this page.
@@ -156,7 +158,7 @@ There are two common cases:
 1. If you disable VAD entirely with `audio.input.turnDetection = null`, you are responsible for committing audio turns and then sending `response.create`.
 2. If you keep VAD enabled but set `turnDetection.interruptResponse = false` and `turnDetection.createResponse = false`, the API still detects turns but leaves response creation up to you.
 
-That second pattern is useful when you want to inspect or moderate user input before the model responds. It matches the official [Realtime conversations guidance on disabling automatic responses](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses).
+Keeping VAD enabled while setting both `turnDetection.interruptResponse` and `turnDetection.createResponse` to `false` is useful when you want to inspect or moderate user input before the model responds. This configuration matches the official [Realtime conversations guidance on disabling automatic responses](https://developers.openai.com/api/docs/guides/realtime-conversations/#keep-vad-but-disable-automatic-responses).
 
 ## Agent capabilities
 
@@ -166,13 +168,15 @@ Similarly to regular agents, you can use handoffs to break your agent into multi
 
 <Code lang="typescript" code={multiAgentsExample} />
 
-Unlike regular agents, handoffs behave slightly differently for Realtime Agents. When a handoff is performed, the ongoing session is updated with the new agent configuration in place. Because of this, the new agent automatically has access to the ongoing conversation history and input filters are currently not applied.
+Unlike regular agents, handoffs behave slightly differently for Voice Agents. When a handoff is performed, the ongoing session is updated with the new agent configuration in place. Because of this, the new agent automatically has access to the ongoing conversation history and input filters are currently not applied.
 
 Because the session stays live, the model for that session does not change during a handoff. Voice changes follow the underlying Realtime API rule: they only work before the session has produced audio output. Realtime handoffs are primarily for swapping between `RealtimeAgent` configurations on the same session; if you need to use a different model, for example a reasoning model like `gpt-5.4`, or delegate to a non-realtime backend agent, use [delegation through tools](#delegation-through-tools).
 
 ### Tools
 
-Just like regular agents, Realtime Agents can call tools to perform actions. Realtime supports **function tools** (executed locally) and **hosted MCP tools** (executed remotely by the Realtime API). You can define a function tool using the same `tool()` helper you would use for a regular agent.
+Just like regular agents, Voice Agents can call tools to perform actions. Realtime supports **function tools** (executed locally) and **hosted MCP tools** (executed remotely by the Realtime API). You can define a function tool using the same `tool()` helper you would use for a regular agent.
+
+Responses-only tool options do not carry over to Voice agents. Function tool `outputSchema` and `allowedCallers` values that include `'programmatic'` are rejected, as are programmatic callers on hosted MCP tools. Use directly callable function or hosted MCP tools in a Realtime session, or delegate work that needs Programmatic Tool Calling to a Responses agent.
 
 <Code lang="typescript" code={defineToolExample} />
 
@@ -190,7 +194,7 @@ The current filtered MCP tool list is also available as `session.availableMcpToo
 
 Hosted MCP setup is easiest to reason about if you treat secure server selection, headers, and approvals as pre-connect configuration. Before `RealtimeSession.connect()` opens the transport, the SDK resolves the active agent's hosted MCP tool definitions and includes the supported MCP fields in the initial session config it sends to the Realtime API.
 
-That timing matters most in browser WebRTC apps. The ephemeral client secret is always minted on your server, so any hosted MCP credentials or custom `headers` that must stay secret should be attached in that server-side `POST /v1/realtime/client_secrets` request as part of the initial `session` payload. Do not put long-lived credentials in browser code and plan to add them later after `connect()` starts.
+Providing secure hosted MCP configuration before `connect()` matters most in browser WebRTC apps. The ephemeral client secret is always minted on your server, so any hosted MCP credentials or custom `headers` that must stay secret should be attached in that server-side `POST /v1/realtime/client_secrets` request as part of the initial `session` payload. Do not put long-lived credentials in browser code and plan to add them later after `connect()` starts.
 
 At the Realtime API level, later `session.update` calls can still change tools and other mutable session fields, and the SDK itself sends `session.update` when the active agent changes. In browser apps, though, you should treat secure Hosted MCP initialization as a server-side, pre-connect concern and keep the browser-side `RealtimeSession` config aligned with what your server minted.
 
@@ -237,7 +241,7 @@ By default, function-tool input guardrails run after approval, immediately befor
 
 ### Guardrails
 
-Guardrails offer a way to monitor whether what the agent has said violated a set of rules and immediately cut off the response. These checks run against the transcript stream of the agent's response. In audio sessions, the SDK uses output audio transcripts and transcript deltas, so the important prerequisite is transcript availability rather than a separate text output modality.
+Guardrails offer a way to monitor whether what the agent has said violated a set of rules and immediately cut off the response. These checks run against the output stream of the agent's response. In text-only sessions, the SDK evaluates output text deltas. In audio sessions, it uses output audio transcripts and transcript deltas, so the important prerequisite is transcript availability rather than a separate text output modality.
 
 The guardrails you provide run asynchronously as a model response is returned, allowing you to cut off the response based on a predefined classification trigger, for example "mentions a specific banned word".
 

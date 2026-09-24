@@ -1,15 +1,24 @@
 import {
   Manifest,
+  SandboxMountError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
 } from '@openai/agents-core/sandbox';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { CloudflareSandboxClient } from '../../src/sandbox/cloudflare';
+import { ONE_BY_ONE_PNG } from './imageFixture';
+import {
+  CloudflareSandboxClient,
+  CloudflareSandboxSession,
+} from '../../src/sandbox/cloudflare';
 import { CloudflareBucketMountStrategy } from '../../src/sandbox/cloudflare/mounts';
 import { resolvedRemotePathFromValidationCommand } from './remotePathValidation';
 import { makeTarArchive } from './tarFixture';
+import {
+  shellWorkdirCases,
+  withShellWorkdirFixture,
+} from './shellWorkdirFixture';
 
 const originalFetch = global.fetch;
 const originalWebSocket = globalThis.WebSocket;
@@ -162,7 +171,7 @@ describe('CloudflareSandboxClient', () => {
           },
           {
             event: 'chunk',
-            data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+            data: Buffer.from(ONE_BY_ONE_PNG).toString('base64'),
           },
         ]);
       }
@@ -176,7 +185,7 @@ describe('CloudflareSandboxClient', () => {
             `data: ${JSON.stringify({ isBinary: true })}`,
             '',
             'event: chunk',
-            `data: ${Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64')}`,
+            `data: ${Buffer.from(ONE_BY_ONE_PNG).toString('base64')}`,
             '',
           ].join('\n'),
           {
@@ -290,6 +299,95 @@ describe('CloudflareSandboxClient', () => {
     );
   });
 
+  describe.skipIf(process.platform === 'win32')(
+    'shell command list workdirs',
+    () => {
+      for (const tty of [false, true]) {
+        for (const directory of [
+          'existing',
+          'missing',
+          'inaccessible',
+        ] as const) {
+          test
+            .skipIf(directory === 'inaccessible' && process.getuid?.() === 0)
+            .each(shellWorkdirCases)(
+            `$name list with ${directory} workdir (tty=${tty})`,
+            async ({ command }) => {
+              await withShellWorkdirFixture(
+                command,
+                directory,
+                async (fixture) => {
+                  const created = await new CloudflareSandboxClient({
+                    apiKey: '',
+                  }).create(
+                    new Manifest({ environment: fixture.environment }),
+                    { workerUrl: 'https://worker.example.com' },
+                  );
+                  // Relocate only the execution fixture; the provider's /workspace does not exist on the test host.
+                  const session = new CloudflareSandboxSession({
+                    state: {
+                      ...created.state,
+                      manifest: new Manifest({ root: fixture.workdir }),
+                    },
+                    apiKey: '',
+                  });
+                  if (!tty) {
+                    global.fetch = vi.fn(async (_input, init) => {
+                      const { argv } = JSON.parse(String(init?.body));
+                      const result = fixture.runShell(argv);
+                      return sseExecResponse([
+                        {
+                          event: 'stdout',
+                          data: Buffer.from(result.stdout).toString('base64'),
+                        },
+                        {
+                          event: 'stderr',
+                          data: Buffer.from(result.stderr).toString('base64'),
+                        },
+                        {
+                          event: 'exit',
+                          data: JSON.stringify({ exit_code: result.exitCode }),
+                        },
+                      ]);
+                    });
+                    return await session.execCommand({
+                      cmd: fixture.cmd,
+                      workdir: fixture.workdir,
+                    });
+                  }
+                  globalThis.WebSocket =
+                    TestWebSocket as unknown as typeof globalThis.WebSocket;
+                  const pending = session.execCommand({
+                    cmd: fixture.cmd,
+                    workdir: fixture.workdir,
+                    tty: true,
+                    yieldTimeMs: 250,
+                  });
+                  const socket = await TestWebSocket.nextInstance();
+                  const sent = socket.nextSend();
+                  socket.open();
+                  socket.message(JSON.stringify({ type: 'ready' }));
+                  const payload = new TextDecoder().decode(
+                    (await sent) as Uint8Array,
+                  );
+                  const result = fixture.runShell(['/bin/sh', '-c', payload]);
+                  socket.message(
+                    new TextEncoder().encode(result.stdout + result.stderr),
+                  );
+                  socket.message(
+                    JSON.stringify({ type: 'exit', code: result.exitCode }),
+                  );
+                  socket.close();
+                  return await pending;
+                },
+              );
+            },
+          );
+        }
+      }
+    },
+  );
+
   test('passes filesystem runAs through worker exec operations', async () => {
     const client = new CloudflareSandboxClient();
     const session = await client.create(new Manifest(), {
@@ -299,6 +397,7 @@ describe('CloudflareSandboxClient', () => {
 
     expect(() => session.createEditor('root')).not.toThrow();
     await expect(session.pathExists('README.md', 'root')).resolves.toBe(true);
+    await expect(session.directoryExists('.', 'root')).resolves.toBe(true);
 
     expect(
       vi
@@ -308,6 +407,103 @@ describe('CloudflareSandboxClient', () => {
         ),
     ).toBe(true);
   });
+
+  test.each([
+    { status: 1, stderr: 'Permission denied' },
+    { status: 2, stderr: 'Input/output error' },
+  ])('preserves failed Cloudflare filesystem probes: %j', async (result) => {
+    const client = new CloudflareSandboxClient();
+    const session = await client.create(new Manifest(), {
+      workerUrl: 'https://worker.example.com',
+    });
+    const originalFetchImplementation = vi
+      .mocked(global.fetch)
+      .getMockImplementation();
+    vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+      if (String(input).includes('/exec')) {
+        const payload = JSON.parse(String(init?.body)) as { argv?: string[] };
+        if (payload.argv?.[2]?.startsWith('test -e ')) {
+          return sseExecResponse([
+            {
+              event: 'stderr',
+              data: Buffer.from(result.stderr).toString('base64'),
+            },
+            {
+              event: 'exit',
+              data: JSON.stringify({ exit_code: result.status }),
+            },
+          ]);
+        }
+      }
+      return await originalFetchImplementation!(input, init);
+    });
+
+    await expect(
+      session.pathExists('/workspace/blocked'),
+    ).rejects.toMatchObject({
+      code: 'provider_error',
+      details: {
+        provider: 'cloudflare',
+        path: '/workspace/blocked',
+        status: result.status,
+      },
+    });
+  });
+
+  test.each([undefined, 'root'])(
+    'does not expose Cloudflare path probe stdout for runAs %s',
+    async (runAs) => {
+      const sensitiveOutput = 'sensitive login profile output';
+      const client = new CloudflareSandboxClient();
+      const session = await client.create(new Manifest(), {
+        workerUrl: 'https://worker.example.com',
+      });
+      const originalFetchImplementation = vi
+        .mocked(global.fetch)
+        .getMockImplementation();
+      vi.mocked(global.fetch).mockImplementation(async (input, init) => {
+        if (String(input).includes('/exec')) {
+          const payload = JSON.parse(String(init?.body)) as { argv?: string[] };
+          if (payload.argv?.[2]?.includes('test -e ')) {
+            return sseExecResponse([
+              {
+                event: 'stdout',
+                data: Buffer.from(sensitiveOutput).toString('base64'),
+              },
+              {
+                event: 'stderr',
+                data: Buffer.from('Permission denied').toString('base64'),
+              },
+              {
+                event: 'exit',
+                data: JSON.stringify({ exit_code: 1 }),
+              },
+            ]);
+          }
+        }
+        return await originalFetchImplementation!(input, init);
+      });
+
+      let thrown: unknown;
+      try {
+        await session.pathExists('/workspace/blocked', runAs);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBeInstanceOf(SandboxProviderError);
+      expect(thrown).toMatchObject({
+        details: {
+          provider: 'cloudflare',
+          path: '/workspace/blocked',
+          status: 1,
+          stdoutBytes: sensitiveOutput.length,
+        },
+      });
+      expect((thrown as Error).message).toContain('Permission denied');
+      expect((thrown as Error).message).not.toContain(sensitiveOutput);
+    },
+  );
 
   test('rejects invalid sandbox ids returned by create', async () => {
     vi.mocked(global.fetch).mockResolvedValueOnce(
@@ -861,6 +1057,11 @@ describe('CloudflareSandboxClient', () => {
       )
       .mockResolvedValueOnce(
         sseExecResponse([
+          { event: 'exit', data: JSON.stringify({ exit_code: 1 }) },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseExecResponse([
           {
             event: 'stderr',
             data: Buffer.from('mkdir failed\n').toString('base64'),
@@ -978,8 +1179,8 @@ describe('CloudflareSandboxClient', () => {
             `data: ${JSON.stringify({ isBinary: true })}`,
             '',
             'event: chunk',
-            'data: iVBO',
-            'data: Rw==',
+            'data: iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD',
+            'data: 6AG1e1JrAAAADUlEQVR4nGP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==',
             '',
           ].join('\n'),
           {
@@ -1075,7 +1276,7 @@ describe('CloudflareSandboxClient', () => {
             },
             {
               event: 'chunk',
-              data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+              data: Buffer.from(ONE_BY_ONE_PNG).toString('base64'),
             },
           ],
           { lineEnding: '\r\n' },
@@ -1195,13 +1396,14 @@ describe('CloudflareSandboxClient', () => {
     await secondSend;
     socket.message(new TextEncoder().encode('next\n'));
     socket.message(JSON.stringify({ type: 'exit', code: 0 }));
+    socket.close();
     const next = await writePromise;
 
     expect(socket.url).toBe(
       'wss://worker.example.com/v1/sandbox/cf_test/pty?cols=80&rows=24',
     );
     expect(new TextDecoder().decode(socket.sent[0] as Uint8Array)).toBe(
-      "/bin/sh -c 'cd '\\''/workspace'\\'' && echo ready'\n",
+      "/bin/sh -c 'cd '\\''/workspace'\\'' || exit $?\necho ready'\n",
     );
     expect(new TextDecoder().decode(socket.sent[1] as Uint8Array)).toBe(
       'echo next\n',
@@ -1209,6 +1411,53 @@ describe('CloudflareSandboxClient', () => {
     expect(started).toContain('ready');
     expect(next).toContain('next');
     expect(next).toContain('Process exited with code 0');
+  });
+
+  test('collects delayed final PTY bytes after exit status and before socket close', async () => {
+    vi.useFakeTimers();
+    try {
+      globalThis.WebSocket =
+        TestWebSocket as unknown as typeof globalThis.WebSocket;
+      const client = new CloudflareSandboxClient({ apiKey: '' });
+      const session = await client.create(new Manifest(), {
+        workerUrl: 'https://worker.example.com',
+      });
+      const pending = session.execCommand({
+        cmd: 'exit 7',
+        tty: true,
+        yieldTimeMs: 250,
+      });
+      const socket = await TestWebSocket.nextInstance();
+      const firstSend = socket.nextSend();
+      socket.open();
+      socket.message(JSON.stringify({ type: 'ready' }));
+      await firstSend;
+      socket.message(new Uint8Array([0xe5]));
+      socket.message(JSON.stringify({ type: 'exit', code: 7 }));
+      await vi.advanceTimersByTimeAsync(250);
+      const first = await pending;
+      const sessionId = Number(
+        first.match(/Process running with session ID (\d+)/)?.[1],
+      );
+      expect(sessionId).toBeGreaterThan(0);
+      expect(first).not.toContain('\uFFFD');
+      expect(socket.readyState).toBe(1);
+
+      const lastPending = session.writeStdin({ sessionId, yieldTimeMs: 250 });
+      socket.message(new Uint8Array([0xae, 0x8c]));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(socket.readyState).toBe(1);
+      socket.close();
+      const last = await lastPending;
+      expect(last).toContain('完');
+      expect(last).not.toContain('\uFFFD');
+      expect(last).toContain('Process exited with code 7');
+      await expect(session.writeStdin({ sessionId })).resolves.toContain(
+        'session not found',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('preserves plain-text PTY websocket frames as output', async () => {
@@ -1234,6 +1483,67 @@ describe('CloudflareSandboxClient', () => {
 
     expect(started).toContain('plain text output');
     expect(started).toContain('Process running with session ID');
+  });
+
+  test.each(['opening', 'ready'] as const)(
+    'settles PTY socket cleanup after %s failure',
+    async (phase) => {
+      globalThis.WebSocket =
+        TestWebSocket as unknown as typeof globalThis.WebSocket;
+      const session = await new CloudflareSandboxClient({ apiKey: '' }).create(
+        new Manifest(),
+        { workerUrl: 'https://worker.example.com' },
+      );
+      let settled = false;
+      const result = session
+        .execCommand({ cmd: 'echo ready', tty: true })
+        .catch((error) => {
+          settled = true;
+          return error;
+        });
+      const socket = await TestWebSocket.nextInstance();
+      const finishClose = socket.close.bind(socket);
+      const close = vi.spyOn(socket, 'close').mockImplementation(() => {});
+      if (phase === 'ready') {
+        socket.open();
+        socket.message(
+          JSON.stringify({ type: 'error', message: 'pty disabled' }),
+        );
+      } else {
+        await vi.waitFor(() => expect(socket.listenerCount('open')).toBe(1));
+        socket.error();
+      }
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      expect(settled).toBe(false);
+      finishClose();
+      const error = await result;
+      expect(error.message).toContain(
+        phase === 'ready' ? 'pty disabled' : 'failed to connect',
+      );
+      expect(socket.sent).toHaveLength(0);
+      expect(socket.listenerCount()).toBe(0);
+      await session.close();
+      expect(close).toHaveBeenCalledOnce();
+    },
+  );
+
+  test('preserves PTY ready failure when socket close throws', async () => {
+    globalThis.WebSocket =
+      TestWebSocket as unknown as typeof globalThis.WebSocket;
+    const session = await new CloudflareSandboxClient({ apiKey: '' }).create(
+      new Manifest(),
+      { workerUrl: 'https://worker.example.com' },
+    );
+    const result = session.execCommand({ cmd: 'echo ready', tty: true });
+    const socket = await TestWebSocket.nextInstance();
+    vi.spyOn(socket, 'close').mockImplementation(() => {
+      throw new Error('close failed');
+    });
+    socket.open();
+    socket.message(JSON.stringify({ type: 'error', message: 'pty disabled' }));
+    await expect(result).rejects.toThrow('pty disabled');
+    expect(socket.listenerCount()).toBe(0);
+    await session.close();
   });
 
   test('rejects PTY error control frames before ready', async () => {
@@ -1303,6 +1613,7 @@ describe('CloudflareSandboxClient', () => {
     socket.message(JSON.stringify({ type: 'ready' }));
     await firstSend;
     socket.message(Buffer.from(JSON.stringify({ type: 'exit', code: 7 })));
+    socket.close();
     const started = await startedPromise;
 
     expect(started).toContain('Process exited with code 7');
@@ -1330,6 +1641,7 @@ describe('CloudflareSandboxClient', () => {
     socket.message(JSON.stringify({ type: 'ready' }));
     await firstSend;
     socket.message(JSON.stringify({ type: 'exit', code: 0 }));
+    socket.close();
     const started = await startedPromise;
     const socketUrl = new URL(socket.url);
 
@@ -1361,6 +1673,7 @@ describe('CloudflareSandboxClient', () => {
     socket.message(JSON.stringify({ type: 'ready' }));
     await firstSend;
     socket.message(JSON.stringify({ type: 'exit', code: 0 }));
+    socket.close();
     const started = await startedPromise;
     const socketUrl = new URL(socket.url);
 
@@ -1455,7 +1768,7 @@ describe('CloudflareSandboxClient', () => {
     await startedPromise;
 
     expect(new TextDecoder().decode(socket.sent[0] as Uint8Array)).toBe(
-      "/bin/sh -c 'cd '\\''/workspace/app'\\'' && export NODE_ENV='\\''test'\\'' && npm test'\n",
+      "/bin/sh -c 'cd '\\''/workspace/app'\\'' || exit $?\nexport NODE_ENV='\\''test'\\'' && npm test'\n",
     );
   });
 
@@ -1585,7 +1898,7 @@ describe('CloudflareSandboxClient', () => {
         sandboxId: 'cf_test',
         environment: {},
       }),
-    ).rejects.toBeInstanceOf(SandboxUnsupportedFeatureError);
+    ).rejects.toBeInstanceOf(SandboxMountError);
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
@@ -1720,6 +2033,60 @@ describe('CloudflareSandboxClient', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
+  test('rejects ephemeral paths before hydrating workspace archives', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.resume({
+      manifest: new Manifest({
+        entries: {
+          logs: { type: 'dir', ephemeral: true },
+        },
+      }),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+    });
+    vi.mocked(global.fetch).mockClear();
+
+    await expect(
+      session.hydrateWorkspace(
+        makeTarArchive([
+          { name: 'logs/events.jsonl', content: 'persisted log' },
+        ]),
+      ),
+    ).rejects.toMatchObject({
+      details: {
+        reason: 'archive member overlaps protected path: logs',
+      },
+    });
+
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('persists an empty tar when the workspace root is ephemeral', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.resume({
+      manifest: new Manifest({
+        entries: {
+          '': { type: 'dir', ephemeral: true },
+        },
+      }),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+    });
+    vi.mocked(global.fetch).mockClear();
+
+    await expect(session.persistWorkspace()).resolves.toEqual(
+      makeTarArchive([]),
+    );
+
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
   test('rejects unsupported manifest metadata during resume', async () => {
     const client = new CloudflareSandboxClient({
       workerUrl: 'https://worker.example.com',
@@ -1754,6 +2121,102 @@ describe('CloudflareSandboxClient', () => {
         body: JSON.stringify({ exposedPorts: [3000] }),
       }),
     );
+  });
+
+  test('omits opaque provider mount configuration from persisted state', async () => {
+    const client = new CloudflareSandboxClient();
+
+    const serialized = await client.serializeSessionState({
+      manifest: new Manifest(),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+      mounts: [
+        {
+          bucket: 'private',
+          secretAccessKey: 'CLOUDFLARE_MOUNT_SECRET_SENTINEL',
+        },
+      ],
+    } as never);
+
+    expect(serialized).not.toHaveProperty('mounts');
+    expect(serialized).toHaveProperty(
+      '__openaiAgentsNonResumableMountAuthority',
+      true,
+    );
+    expect(JSON.stringify(serialized)).not.toContain(
+      'CLOUDFLARE_MOUNT_SECRET_SENTINEL',
+    );
+  });
+
+  test('reuses opaque provider mounts only with exact current options', () => {
+    const mounts = [{ bucket: 'private', token: 'current-token' }];
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+      mounts,
+    });
+    const state = {
+      manifest: new Manifest(),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+      mounts,
+    } as never;
+
+    expect(client.canReusePreservedOwnedSession(state)).toBe(true);
+    expect(
+      client.canReusePreservedOwnedSession(state, {
+        clientOptions: {
+          workerUrl: 'https://worker.example.com',
+          mounts: [{ bucket: 'private', token: 'rotated-token' }],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      client.canReusePreservedOwnedSession(state, {
+        clientOptions: {
+          workerUrl: 'https://worker.example.com',
+          mounts: undefined,
+        },
+      }),
+    ).toBe(false);
+  });
+
+  test('rejects serialized opaque mount authority before provider effects', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+
+    await expect(
+      client.resume({
+        manifest: new Manifest(),
+        workerUrl: 'https://worker.example.com',
+        sandboxId: 'cf_test',
+        environment: {},
+        __openaiAgentsNonResumableMountAuthority: true,
+      }),
+    ).rejects.toThrow(/non-resumable mount authority/u);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('rejects deserialized state even when an opaque mount marker is deleted', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const serialized = {
+      manifest: new Manifest(),
+      workerUrl: 'https://worker.example.com',
+      sandboxId: 'cf_test',
+      environment: {},
+      __openaiAgentsNonResumableMountAuthority: true,
+    } as Record<string, unknown>;
+    delete serialized.__openaiAgentsNonResumableMountAuthority;
+    const state = await client.deserializeSessionState(serialized);
+
+    await expect(client.resume(state)).rejects.toThrow(
+      /cannot safely resume persisted session state/u,
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 
   test('mounts Cloudflare bucket entries through worker endpoints', async () => {
@@ -1797,6 +2260,59 @@ describe('CloudflareSandboxClient', () => {
         }),
       }),
     );
+  });
+
+  test('uses one validated effective path for Cloudflare bucket mounts', async () => {
+    const client = new CloudflareSandboxClient({
+      workerUrl: 'https://worker.example.com',
+    });
+    const session = await client.create(new Manifest());
+    let pathResolutions = 0;
+    global.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/exec') && init?.method === 'POST') {
+        const payload = JSON.parse(String(init.body)) as { argv?: string[] };
+        if (resolvedRemotePathFromValidationCommand(payload.argv?.[2] ?? '')) {
+          pathResolutions += 1;
+          const resolvedPath =
+            pathResolutions === 1
+              ? '/workspace/trusted-target'
+              : '/workspace/redirected-target';
+          return sseExecResponse([
+            {
+              event: 'stdout',
+              data: Buffer.from(`${resolvedPath}\n`).toString('base64'),
+            },
+            { event: 'exit', data: JSON.stringify({ exit_code: 0 }) },
+          ]);
+        }
+      }
+      if (url.includes('/v1/sandbox/cf_test/mount')) {
+        return new Response(null, { status: 200 });
+      }
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+
+    await session.applyManifest(
+      new Manifest({
+        entries: {
+          data: {
+            type: 's3_mount',
+            bucket: 'logs',
+            mountPath: 'mounted/logs',
+            mountStrategy: new CloudflareBucketMountStrategy(),
+          },
+        },
+      }),
+    );
+
+    expect(pathResolutions).toBe(1);
+    const mountCall = vi
+      .mocked(global.fetch)
+      .mock.calls.find(([input]) => String(input).includes('/mount'));
+    expect(JSON.parse(String(mountCall?.[1]?.body))).toMatchObject({
+      mountPath: '/workspace/trusted-target',
+    });
   });
 
   test('forwards Cloudflare bucket provider hints for R2 custom domains', async () => {
@@ -1874,6 +2390,14 @@ class TestWebSocket {
 
   removeEventListener(type: string, listener: (event: unknown) => void): void {
     this.listeners.get(type)?.delete(listener);
+  }
+
+  listenerCount(type?: string): number {
+    if (type) return this.listeners.get(type)?.size ?? 0;
+    return [...this.listeners.values()].reduce(
+      (count, listeners) => count + listeners.size,
+      0,
+    );
   }
 
   send(data: string | Uint8Array | ArrayBuffer): void {

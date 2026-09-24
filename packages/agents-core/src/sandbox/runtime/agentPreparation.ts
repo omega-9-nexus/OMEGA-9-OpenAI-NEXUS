@@ -1,4 +1,5 @@
 import type { AgentOutputType } from '../../agent';
+import { registerPreparedAgentTools } from '../../agentToolConfiguration';
 import { getDefaultModel } from '../../defaultModel';
 import { UserError } from '../../errors';
 import type { RunContext } from '../../runContext';
@@ -8,6 +9,7 @@ import type { Capability } from '../capabilities';
 import type { SandboxAgent } from '../agent';
 import { cloneManifest, Manifest } from '../manifest';
 import type { SandboxSessionLike, SandboxSessionState } from '../session';
+import type { Span, Trace } from '../../tracing';
 import {
   getDefaultSandboxInstructions,
   renderFilesystemInstructions,
@@ -15,6 +17,7 @@ import {
   renderRemoteMountPolicyInstructions,
 } from './prompts';
 import { manifestWithRunAsUser, sandboxRunAsName } from './runAsManifest';
+import { SandboxWorkspaceScope } from '../workspacePaths';
 
 export { getDefaultSandboxInstructions } from './prompts';
 
@@ -24,6 +27,8 @@ type PrepareSandboxAgentArgs<TContext, TOutput extends AgentOutputType> = {
   capabilities?: Capability[];
   runConfigModel?: SandboxRuntimeModel;
   processManifest?: boolean;
+  tracingParent?: Span<any> | Trace;
+  workspaceScope?: SandboxWorkspaceScope;
 };
 
 export type ResolvedSandboxRuntimeModel = {
@@ -45,6 +50,8 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
   capabilities,
   runConfigModel,
   processManifest = true,
+  tracingParent,
+  workspaceScope = new SandboxWorkspaceScope(),
 }: PrepareSandboxAgentArgs<TContext, TOutput>): SandboxAgent<
   TContext,
   TOutput
@@ -59,7 +66,9 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
     capability
       .bind(session)
       .bindRunAs(agent.runAs)
-      .bindModel(resolvedModel, resolvedModelInstance),
+      .bindModel(resolvedModel, resolvedModelInstance)
+      .bindTracingParent(tracingParent)
+      .bindWorkspaceScope(workspaceScope),
   );
   const boundCapabilityTypes = new Set(
     boundCapabilities.map((capability) => capability.type),
@@ -100,10 +109,10 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
       ),
     {},
   );
-  const tools = [
-    ...agent.tools,
-    ...boundCapabilities.flatMap((capability) => capability.tools()),
-  ];
+  const capabilityTools = boundCapabilities.flatMap((capability) =>
+    capability.tools(),
+  );
+  const tools = [...agent.tools, ...capabilityTools];
 
   const prepared = agent.clone({
     capabilities: boundCapabilities,
@@ -167,21 +176,15 @@ export function prepareSandboxAgent<TContext, TOutput extends AgentOutputType>({
         );
       }
 
-      segments.push(renderFilesystemInstructions(runtimeManifest));
+      segments.push(
+        renderFilesystemInstructions(runtimeManifest, workspaceScope),
+      );
 
       return segments.join('\n\n');
     },
   });
 
-  if (tools.length === 0 && !agent.hasExplicitToolConfig()) {
-    // agent.clone() sees an explicit tools array, but an empty post-capability tool set
-    // should preserve the original "no explicit tools" semantics for tool choice.
-    (
-      prepared as unknown as {
-        _toolsExplicitlyConfigured: boolean;
-      }
-    )._toolsExplicitlyConfigured = false;
-  }
+  registerPreparedAgentTools(prepared, agent, capabilityTools);
 
   prepared.runtimeManifest = runtimeManifest;
   return prepared;

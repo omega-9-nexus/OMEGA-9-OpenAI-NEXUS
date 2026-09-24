@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  afterAll,
+  vi,
+} from 'vitest';
 
 import {
   timeIso,
@@ -29,7 +37,6 @@ import {
 } from '../src/tracing/processor';
 
 import coreLogger from '../src/logger';
-import { allowConsole } from '../../../helpers/tests/console-guard';
 
 import {
   withTrace,
@@ -66,14 +73,23 @@ import { Agent } from '../src/agent';
 import { StreamedRunResult } from '../src/result';
 import { RunContext } from '../src/runContext';
 import { RunState } from '../src/runState';
-import { FakeModel, fakeModelMessage, FakeModelProvider } from './stubs';
+import { fakeModelMessage, ScriptedModelProvider } from './stubs';
 import { Usage } from '../src/usage';
-import * as protocol from '../src/types/protocol';
 import { setDefaultModelProvider } from '../src/providers';
 import { AsyncLocalStorage as BrowserAsyncLocalStorage } from '../src/shims/shims-browser';
 import { supportsProcessLifecycleEvents as workerdSupportsProcessLifecycleEvents } from '../src/shims/shims-workerd';
+import { ScriptedModel, modelResponse, modelStream } from '../src/testing';
+import type { StreamEvent } from '../src/types/protocol';
 
 const ALS_SYMBOL = Symbol.for('openai.agents.core.asyncLocalStorage');
+const originalProcessMaxListeners = process.getMaxListeners();
+
+// This file intentionally constructs many providers to exercise lifecycle
+// listeners. Raise the limit locally so Node does not report a false leak.
+process.setMaxListeners(originalProcessMaxListeners + 20);
+afterAll(() => {
+  process.setMaxListeners(originalProcessMaxListeners);
+});
 
 class TestExporter implements TracingExporter {
   public exported: Array<(Trace | Span<any>)[]> = [];
@@ -474,13 +490,12 @@ describe('Trace & Span lifecycle', () => {
       onceSpy.mockRestore();
       onSpy.mockRestore();
       vi.resetModules();
-      vi.unmock('@openai/agents-core/_shims');
+      vi.doUnmock('@openai/agents-core/_shims');
     }
   });
 
   it('does not force exit when beforeExit tracing cleanup times out', async () => {
     vi.useFakeTimers();
-    allowConsole(['warn']);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
       throw new Error('process.exit should not be called');
@@ -633,7 +648,7 @@ describe('Span creation inherits tracing fields from parents', () => {
 
 describe('Runner tracing configuration', () => {
   beforeEach(() => {
-    setDefaultModelProvider(new FakeModelProvider());
+    setDefaultModelProvider(new ScriptedModelProvider());
     setTracingDisabled(false);
   });
 
@@ -648,11 +663,11 @@ describe('Runner tracing configuration', () => {
 
     const agent = new Agent({
       name: 'TestAgent',
-      model: new FakeModel([
-        {
+      model: new ScriptedModel([
+        modelResponse({
           output: [fakeModelMessage('hi')],
           usage: new Usage(),
-        },
+        }),
       ]),
     });
 
@@ -669,7 +684,6 @@ describe('Runner tracing configuration', () => {
 
 describe('ConsoleSpanExporter', () => {
   it('skips export when tracing is disabled', async () => {
-    allowConsole(['log']);
     const debugSpy = vi.spyOn(coreLogger, 'debug').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     setTracingDisabled(true);
@@ -688,8 +702,13 @@ describe('ConsoleSpanExporter', () => {
   });
 
   it('logs traces and spans when tracing is enabled', async () => {
-    allowConsole(['log']);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const modelDataSpy = vi
+      .spyOn(coreLogger, 'dontLogModelData', 'get')
+      .mockReturnValue(false);
+    const toolDataSpy = vi
+      .spyOn(coreLogger, 'dontLogToolData', 'get')
+      .mockReturnValue(false);
     const originalEnv = process.env.NODE_ENV;
     const originalDisableTracing = process.env.OPENAI_AGENTS_DISABLE_TRACING;
     process.env.NODE_ENV = 'production';
@@ -721,6 +740,8 @@ describe('ConsoleSpanExporter', () => {
     expect(messages.some((msg) => msg.includes('Export span'))).toBe(true);
 
     logSpy.mockRestore();
+    modelDataSpy.mockRestore();
+    toolDataSpy.mockRestore();
     process.env.NODE_ENV = originalEnv;
     if (typeof originalDisableTracing === 'undefined') {
       delete process.env.OPENAI_AGENTS_DISABLE_TRACING;
@@ -729,6 +750,57 @@ describe('ConsoleSpanExporter', () => {
     }
     setTracingDisabled(true);
   });
+
+  it.each([
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'redacts console-exported trace data when model=%s or tool=%s logging is disabled',
+    async (dontLogModelData, dontLogToolData) => {
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(
+        dontLogModelData,
+      );
+      vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(
+        dontLogToolData,
+      );
+      const originalEnv = process.env.NODE_ENV;
+      const originalDisableTracing = process.env.OPENAI_AGENTS_DISABLE_TRACING;
+      process.env.NODE_ENV = 'production';
+      delete process.env.OPENAI_AGENTS_DISABLE_TRACING;
+      setTracingDisabled(false);
+      const secret = 'SECRET_CONSOLE_TRACE_123';
+      const exporter = new ConsoleSpanExporter();
+      const trace = new Trace({ name: secret, groupId: secret });
+      const span = new Span(
+        {
+          traceId: trace.traceId,
+          data: { type: 'custom', name: secret, data: { secret } },
+        },
+        new TestProcessor(),
+      );
+
+      await exporter.export([trace, span]);
+
+      expect(logSpy).toHaveBeenCalledWith(
+        '[Exporter] Export trace. Trace data is redacted.',
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        '[Exporter] Export span. Span data is redacted.',
+      );
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain(secret);
+
+      vi.restoreAllMocks();
+      process.env.NODE_ENV = originalEnv;
+      if (typeof originalDisableTracing === 'undefined') {
+        delete process.env.OPENAI_AGENTS_DISABLE_TRACING;
+      } else {
+        process.env.OPENAI_AGENTS_DISABLE_TRACING = originalDisableTracing;
+      }
+      setTracingDisabled(true);
+    },
+  );
 });
 
 // -----------------------------------------------------------------------------------------
@@ -865,7 +937,7 @@ describe('BatchTraceProcessor', () => {
       expect(exportCalls).toBe(1);
       expect(errorSpy).toHaveBeenCalledWith(
         'Tracing exporter failed to export batch',
-        expect.any(Error),
+        'object',
       );
 
       await processor.onTraceStart(recovered);
@@ -877,6 +949,52 @@ describe('BatchTraceProcessor', () => {
       await processor.shutdown();
     } finally {
       errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('redacts exporter exceptions and continues scheduled exports', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(coreLogger, 'error').mockImplementation(() => {});
+    vi.spyOn(coreLogger, 'dontLogModelData', 'get').mockReturnValue(true);
+    vi.spyOn(coreLogger, 'dontLogToolData', 'get').mockReturnValue(false);
+    try {
+      const secret = 'SECRET_TRACE_EXPORTER_ERROR_123';
+      let exportCalls = 0;
+      const exported: Array<(Trace | Span<any>)[]> = [];
+      const flakyExporter: TracingExporter = {
+        export: async (items) => {
+          exportCalls += 1;
+          if (exportCalls === 1) {
+            throw new Error(secret);
+          }
+          exported.push([...items]);
+        },
+      };
+      const processor = new BatchTraceProcessor(flakyExporter, {
+        maxQueueSize: 10,
+        maxBatchSize: 1,
+        scheduleDelay: 50,
+      });
+      const failed = new Trace({ name: 'failed' });
+      const recovered = new Trace({ name: 'recovered' });
+
+      await processor.onTraceStart(failed);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Tracing exporter failed to export batch',
+        'object',
+      );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secret);
+
+      await processor.onTraceStart(recovered);
+      await vi.advanceTimersByTimeAsync(60);
+
+      expect(exportCalls).toBe(2);
+      expect(exported).toEqual([[recovered]]);
+      await processor.shutdown();
+    } finally {
+      vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });
@@ -943,8 +1061,8 @@ describe('BatchTraceProcessor', () => {
     );
 
     vi.resetModules();
-    vi.unmock('@openai/agents-core/_shims');
-    vi.unmock('../src/logger');
+    vi.doUnmock('@openai/agents-core/_shims');
+    vi.doUnmock('../src/logger');
   });
 
   it('logs a timeout flush during shutdown when the timeout elapses', async () => {
@@ -1420,7 +1538,7 @@ describe('withTrace & span helpers (integration)', () => {
 
   it('streaming run waits for stream loop to complete before calling onTraceEnd', async () => {
     // Set up model provider
-    setDefaultModelProvider(new FakeModelProvider());
+    setDefaultModelProvider(new ScriptedModelProvider());
 
     const traceStartTimes: number[] = [];
     const traceEndTimes: number[] = [];
@@ -1450,35 +1568,24 @@ describe('withTrace & span helpers (integration)', () => {
     const orderProcessor = new OrderTrackingProcessor();
     setTraceProcessors([orderProcessor]);
 
-    // Create a fake model that supports streaming
-    class StreamingFakeModel extends FakeModel {
-      async *getStreamedResponse(
-        _request: any,
-      ): AsyncIterable<protocol.StreamEvent> {
-        const response = await this.getResponse(_request);
-        yield {
-          type: 'response_done',
-          response: {
-            id: 'resp-1',
-            usage: {
-              requests: 1,
-              inputTokens: 0,
-              outputTokens: 0,
-              totalTokens: 0,
-            },
-            output: response.output,
-          },
-        } as any;
-      }
-    }
-
     const agent = new Agent({
       name: 'TestAgent',
-      model: new StreamingFakeModel([
-        {
-          output: [fakeModelMessage('Final output')],
-          usage: new Usage(),
-        },
+      model: new ScriptedModel([
+        modelStream([
+          {
+            type: 'response_done',
+            response: {
+              id: 'resp-1',
+              usage: {
+                requests: 1,
+                inputTokens: 0,
+                outputTokens: 0,
+                totalTokens: 0,
+              },
+              output: [fakeModelMessage('Final output')],
+            },
+          } as StreamEvent,
+        ]),
       ]),
     });
 
@@ -2236,5 +2343,168 @@ describe('ResponseSpanData serialization', () => {
     expect(json.span_data.response_id).toBe('resp_123');
     expect(json.span_data).not.toHaveProperty('_input');
     expect(json.span_data).not.toHaveProperty('_response');
+  });
+});
+
+// Regression: forceFlush must not resolve while a previously-triggered export is still running.
+describe('BatchTraceProcessor forceFlush in-flight export', () => {
+  it('waits for an in-flight export after the buffer has been drained', async () => {
+    let markExportStarted!: () => void;
+    let releaseExport!: () => void;
+    const exportStarted = new Promise<void>((resolve) => {
+      markExportStarted = resolve;
+    });
+    const exportReleased = new Promise<void>((resolve) => {
+      releaseExport = resolve;
+    });
+    const delayedExporter: TracingExporter = {
+      export: async () => {
+        markExportStarted();
+        await exportReleased;
+      },
+    };
+    const processor = new BatchTraceProcessor(delayedExporter, {
+      maxQueueSize: 10,
+      maxBatchSize: 100,
+      exportTriggerRatio: 0.1,
+      scheduleDelay: 10000,
+    });
+
+    await processor.onTraceStart(new Trace({ name: 'first' }));
+    const pendingExport = processor.onTraceStart(new Trace({ name: 'second' }));
+    await exportStarted;
+
+    let flushSettled = false;
+    const flushPromise = processor.forceFlush().then(() => {
+      flushSettled = true;
+    });
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(flushSettled).toBe(false);
+    } finally {
+      releaseExport();
+      await pendingExport;
+      await flushPromise;
+      await processor.shutdown();
+    }
+  });
+
+  it('waits for a surviving export when a concurrent forced batch fails', async () => {
+    const errorSpy = vi.spyOn(coreLogger, 'error').mockImplementation(() => {});
+    let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
+    let markSecondAttempted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    const firstReleased = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const secondAttempted = new Promise<void>((resolve) => {
+      markSecondAttempted = resolve;
+    });
+    let exportCalls = 0;
+    const exported: Array<(Trace | Span<any>)[]> = [];
+    const exporter: TracingExporter = {
+      export: async (items) => {
+        exportCalls += 1;
+        if (exportCalls === 1) {
+          markFirstStarted();
+          await firstReleased;
+          return;
+        }
+        if (exportCalls === 2) {
+          markSecondAttempted();
+          throw new Error('forced batch failed');
+        }
+        exported.push([...items]);
+      },
+    };
+    const processor = new BatchTraceProcessor(exporter, {
+      maxQueueSize: 10,
+      maxBatchSize: 100,
+      exportTriggerRatio: 0.5,
+      scheduleDelay: 10000,
+    });
+
+    try {
+      for (let index = 0; index < 5; index += 1) {
+        await processor.onTraceStart(new Trace({ name: `queued-${index}` }));
+      }
+      const firstExport = processor.onTraceStart(
+        new Trace({ name: 'trigger-first-export' }),
+      );
+      await firstStarted;
+
+      await processor.onTraceStart(new Trace({ name: 'buffered-for-flush' }));
+      let flushSettled = false;
+      const flushPromise = processor.forceFlush().then(() => {
+        flushSettled = true;
+      });
+
+      await secondAttempted;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(flushSettled).toBe(false);
+
+      releaseFirst();
+      await firstExport;
+      await flushPromise;
+
+      await processor.onTraceStart(new Trace({ name: 'after-failure' }));
+      await processor.forceFlush();
+      expect(exportCalls).toBe(3);
+      expect(exported).toHaveLength(1);
+      expect((exported[0][0] as Trace).name).toBe('after-failure');
+    } finally {
+      releaseFirst?.();
+      await processor.shutdown();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('finishes forceFlush when timed shutdown cancels the export it is waiting for', async () => {
+    vi.useFakeTimers();
+    let markExportStarted!: () => void;
+    const exportStarted = new Promise<void>((resolve) => {
+      markExportStarted = resolve;
+    });
+    let exportSignal: AbortSignal | undefined;
+    const exporter: TracingExporter = {
+      export: async (_items, signal) => {
+        exportSignal = signal;
+        markExportStarted();
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    };
+    const processor = new BatchTraceProcessor(exporter, {
+      maxQueueSize: 10,
+      maxBatchSize: 100,
+      exportTriggerRatio: 0.1,
+      scheduleDelay: 10000,
+    });
+
+    try {
+      await processor.onTraceStart(new Trace({ name: 'queued' }));
+      const activeExport = processor.onTraceStart(
+        new Trace({ name: 'trigger-export' }),
+      );
+      await exportStarted;
+
+      const flushPromise = processor.forceFlush();
+      const shutdownPromise = processor.shutdown(1);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(exportSignal?.aborted).toBe(true);
+      await Promise.all([activeExport, flushPromise, shutdownPromise]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

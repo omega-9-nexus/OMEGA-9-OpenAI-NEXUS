@@ -8,19 +8,25 @@ import {
   expectTypeOf,
 } from 'vitest';
 import type { MessageEvent as WebSocketMessageEvent } from 'ws';
-import type { RealtimeClientMessage } from '../src/clientMessages';
+import type { RealtimeClientMessage, RealtimeSessionConfig } from '../src';
 import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
   OpenAIRealtimeBase,
 } from '../src/openaiRealtimeBase';
 import logger from '../src/logger';
+import { responseDoneEventSchema } from '../src/openaiRealtimeEvents';
+import { hostedMcpTool, tool } from '@openai/agents-core';
+import { z } from 'zod';
+import { RealtimeAgent } from '../src/realtimeAgent';
+import { RealtimeSession } from '../src/realtimeSession';
+import type { RealtimeTransportLayer } from '../src/transportLayer';
 
 class TestBase extends OpenAIRealtimeBase {
   status: 'connected' | 'disconnected' | 'connecting' | 'disconnecting' =
     'connected';
   events: RealtimeClientMessage[] = [];
   afterAudioDoneCalled = 0;
-  connect = vi.fn(async () => {});
+  connect = vi.fn<RealtimeTransportLayer['connect']>(async () => {});
   sendEvent(event: RealtimeClientMessage) {
     this.events.push(event);
   }
@@ -63,6 +69,7 @@ describe('OpenAIRealtimeBase helpers', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -80,6 +87,63 @@ describe('OpenAIRealtimeBase helpers', () => {
 
     expect(transport).toBeInstanceOf(OpenAIRealtimeBase);
     expectTypeOf(transport).toMatchTypeOf<OpenAIRealtimeBase>();
+  });
+
+  it('isolates typed events from mutations to raw wildcard events', () => {
+    const base = new TestBase();
+    const typedEvents: any[] = [];
+    const payload = {
+      type: 'session.updated',
+      event_id: 'evt_1',
+      session: {
+        id: 'session_1',
+        instructions: 'original instructions',
+        provider_nested: { value: 'original value' },
+      },
+      provider_top_level: 123,
+    };
+    const rawListener = vi.fn((event: any) => {
+      expect(event).toEqual(payload);
+      event.session.instructions = 'mutated by raw listener';
+      event.session.provider_nested.value = 'mutated by raw listener';
+    });
+    base.on('*', rawListener);
+    base.on('session.updated', (event) => typedEvents.push(event));
+
+    (base as any)._onMessage({ data: JSON.stringify(payload) });
+
+    expect(rawListener).toHaveBeenCalledOnce();
+    expect(typedEvents).toEqual([
+      {
+        type: 'session.updated',
+        event_id: 'evt_1',
+        session: {
+          id: 'session_1',
+          instructions: 'original instructions',
+          provider_nested: { value: 'original value' },
+        },
+      },
+    ]);
+    expect((base as any)._rawSessionConfig).toEqual(payload.session);
+  });
+
+  it('clones raw events when structuredClone is unavailable', () => {
+    vi.stubGlobal('structuredClone', undefined);
+    const base = new TestBase();
+    const rawListener = vi.fn();
+    base.on('*', rawListener);
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'session.updated',
+        session: { id: 'session_1', instructions: 'hello' },
+      }),
+    });
+
+    expect(rawListener).toHaveBeenCalledWith({
+      type: 'session.updated',
+      session: { id: 'session_1', instructions: 'hello' },
+    });
   });
 
   it('merges session config defaults', () => {
@@ -113,6 +177,46 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(config.model).toBe('gpt-realtime-2.1');
     expect(config.parallel_tool_calls).toBe(false);
     expect(config.reasoning).toEqual({ effort: 'low' });
+  });
+
+  it('forwards GA input audio transcription options', () => {
+    const base = new TestBase();
+    const contextualTranscriptionConfig = {
+      audio: {
+        input: {
+          transcription: {
+            model: 'gpt-transcribe',
+            keywords: ['LegalOn', 'TomoniAI'],
+            languages: ['ja', 'en'],
+            prompt: 'A Japanese conversation about LegalOn and TomoniAI.',
+          },
+        },
+      },
+    } satisfies Partial<RealtimeSessionConfig>;
+    const lowLatencyTranscriptionConfig = {
+      audio: {
+        input: {
+          transcription: {
+            model: 'gpt-live-transcribe',
+            delay: 'low',
+          },
+        },
+      },
+    } satisfies Partial<RealtimeSessionConfig>;
+
+    const contextualPayload = base.buildSessionPayload(
+      contextualTranscriptionConfig,
+    );
+    const lowLatencyPayload = base.buildSessionPayload(
+      lowLatencyTranscriptionConfig,
+    );
+
+    expect(contextualPayload.audio?.input?.transcription).toEqual(
+      contextualTranscriptionConfig.audio.input.transcription,
+    );
+    expect(lowLatencyPayload.audio?.input?.transcription).toEqual(
+      lowLatencyTranscriptionConfig.audio.input.transcription,
+    );
   });
 
   it('preserves explicit null audio input config values', () => {
@@ -193,6 +297,232 @@ describe('OpenAIRealtimeBase helpers', () => {
     const session = (base.events[0] as any)?.session;
     expect(session?.audio?.output?.voice).toBe('echo');
   });
+
+  it('preserves released omission for empty tools and supports raw tool overrides', () => {
+    const base = new TestBase();
+    base.updateSessionConfig({ instructions: 'Updated instructions' });
+    expect(base.events[0]).toMatchObject({ type: 'session.update' });
+    expect(base.events[0]).toHaveProperty('session');
+    expect(base.events[0]).not.toHaveProperty('session.tools');
+
+    base.updateSessionConfig({ tools: [] });
+    expect(base.events[1]).not.toHaveProperty('session.tools');
+
+    base.updateSessionConfig({ tools: [], providerData: { tools: [] } });
+    expect(base.events[2]).toHaveProperty('session.tools', []);
+  });
+
+  it.each(['omitted', 'empty', 'disabled'] as const)(
+    'preserves initial tool configuration when tools are %s',
+    async (toolConfig) => {
+      const tools =
+        toolConfig === 'omitted'
+          ? undefined
+          : toolConfig === 'empty'
+            ? []
+            : [
+                tool({
+                  name: 'disabled',
+                  description: 'A disabled tool.',
+                  parameters: z.object({}),
+                  isEnabled: false,
+                  execute: async () => 'disabled',
+                }),
+              ];
+      const agent = new RealtimeAgent({
+        name: 'Prompt agent',
+        prompt: { promptId: 'pmpt_example' },
+        tools,
+      });
+      const transport = new TestBase();
+      transport.connect.mockImplementation(async (options) => {
+        transport.updateSessionConfig(options.initialSessionConfig ?? {});
+      });
+      const session = new RealtimeSession(agent, { transport });
+
+      try {
+        const initialConfig = await RealtimeSession.computeInitialSessionConfig(
+          agent,
+          { transport },
+        );
+        const initialPayload = transport.buildSessionPayload(initialConfig);
+        expect(initialPayload).toMatchObject({
+          prompt: { id: 'pmpt_example' },
+        });
+        expect(initialConfig.tools).toEqual([]);
+        expect(initialPayload).not.toHaveProperty('tools');
+
+        await session.connect({ apiKey: 'test-key' });
+        expect(transport.events[0]).toMatchObject({
+          type: 'session.update',
+          session: { prompt: { id: 'pmpt_example' } },
+        });
+        expect(transport.events[0]).not.toHaveProperty('session.tools');
+
+        await session.updateAgent(new RealtimeAgent({ name: 'Target' }));
+        expect(transport.events[1]).toMatchObject({
+          type: 'session.update',
+          session: { tools: [] },
+        });
+      } finally {
+        session.close();
+      }
+    },
+  );
+
+  describe.each(['updateAgent', 'handoff'] as const)(
+    '%s tool ownership',
+    (transition) => {
+      it.each([
+        {
+          label: 'tool-less',
+          prompt: undefined,
+          tools: undefined,
+          inherits: false,
+        },
+        {
+          label: 'prompt-owned',
+          prompt: async () => ({ promptId: 'pmpt_target' }),
+          tools: undefined,
+          inherits: true,
+        },
+        {
+          label: 'explicit empty',
+          prompt: { promptId: 'pmpt_target' },
+          tools: [],
+          inherits: true,
+        },
+        {
+          label: 'all disabled',
+          prompt: { promptId: 'pmpt_target' },
+          tools: [
+            tool({
+              name: 'disabled',
+              description: 'A disabled tool.',
+              parameters: z.object({}),
+              isEnabled: false,
+              execute: async () => 'disabled',
+            }),
+          ],
+          inherits: true,
+        },
+      ])(
+        'sends the expected tools for a $label target',
+        async ({ prompt, tools, inherits }) => {
+          const target = new RealtimeAgent({ name: 'Target', prompt, tools });
+          const source = new RealtimeAgent({
+            name: 'Source',
+            tools: [
+              hostedMcpTool({
+                serverLabel: 'example',
+                serverUrl: 'https://example.invalid/mcp',
+                requireApproval: 'always',
+              }),
+            ],
+            handoffs: [target],
+          });
+          // Mock network I/O while retaining the provider's session payload conversion.
+          const transport = new TestBase();
+          transport.connect.mockImplementation(async (options) => {
+            transport.updateSessionConfig(options.initialSessionConfig ?? {});
+          });
+          const session = new RealtimeSession(source, {
+            transport,
+            config: { providerData: { max_output_tokens: 256 } },
+          });
+
+          try {
+            await session.connect({ apiKey: 'test-key' });
+            expect(transport.events).toContainEqual(
+              expect.objectContaining({
+                type: 'session.update',
+                session: expect.objectContaining({
+                  tools: expect.arrayContaining([
+                    expect.objectContaining({
+                      type: 'mcp',
+                      server_label: 'example',
+                    }),
+                    expect.objectContaining({
+                      type: 'function',
+                      name: 'transfer_to_Target',
+                    }),
+                  ]),
+                }),
+              }),
+            );
+            transport.events.length = 0;
+
+            if (transition === 'updateAgent') {
+              await session.updateAgent(target);
+            } else {
+              transport.emit('function_call', {
+                type: 'function_call',
+                name: 'transfer_to_Target',
+                callId: 'handoff-call',
+                arguments: '{}',
+                responseId: 'handoff-response',
+              });
+              await vi.waitFor(() =>
+                expect(session.currentAgent === target).toBe(true),
+              );
+            }
+
+            const update = transport.events.find(
+              (event) => event.type === 'session.update',
+            );
+            expect(update).toBeDefined();
+            expect(update).toHaveProperty('session.max_output_tokens', 256);
+            if (prompt) {
+              expect(update).toHaveProperty('session.prompt', {
+                id: 'pmpt_target',
+              });
+            }
+            if (inherits) {
+              expect(update).not.toHaveProperty('session.tools');
+            } else {
+              expect(update).toHaveProperty('session.tools', []);
+
+              await session.updateAgent(
+                new RealtimeAgent({
+                  name: 'Prompt successor',
+                  prompt: { promptId: 'pmpt_successor' },
+                  tools: [],
+                }),
+              );
+              const successorUpdate = transport.events
+                .filter((event) => event.type === 'session.update')
+                .at(-1);
+              expect(successorUpdate).toHaveProperty(
+                'session.prompt.id',
+                'pmpt_successor',
+              );
+              expect(successorUpdate).not.toHaveProperty('session.tools');
+              expect(successorUpdate).toHaveProperty(
+                'session.max_output_tokens',
+                256,
+              );
+
+              await session.updateAgent(source);
+              const restoredUpdate = transport.events
+                .filter((event) => event.type === 'session.update')
+                .at(-1);
+              expect(restoredUpdate).toHaveProperty(
+                'session.tools',
+                expect.arrayContaining([
+                  expect.objectContaining({
+                    type: 'mcp',
+                    server_label: 'example',
+                  }),
+                ]),
+              );
+            }
+          } finally {
+            session.close();
+          }
+        },
+      );
+    },
+  );
 
   it('whitelists function tools in session payload', () => {
     const base = new TestBase();
@@ -341,6 +671,81 @@ describe('OpenAIRealtimeBase helpers', () => {
 
     expect(logger.error).toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    'applies tool-data logging policy to malformed function call items (%s)',
+    (redactToolData) => {
+      const secret = 'SECRET_REALTIME_TOOL_VALUE_123';
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(
+        redactToolData,
+      );
+      const base = new TestBase();
+      const toolCall = {
+        type: 'function_call',
+        id: '1',
+        callId: 'c1',
+        name: 'tool',
+        arguments: 123,
+        secret,
+      } as any;
+
+      base.sendFunctionCallOutput(toolCall, secret, false);
+
+      if (redactToolData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing tool call item',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing tool call item',
+          expect.any(Error),
+          toolCall,
+        );
+      }
+    },
+  );
+
+  it.each([true, false])(
+    'applies model-data logging policy to invalid response events (%s)',
+    (redactModelData) => {
+      const secret = 'SECRET_REALTIME_MODEL_VALUE_123';
+      vi.spyOn(logger, 'dontLogModelData', 'get').mockReturnValue(
+        redactModelData,
+      );
+      vi.spyOn(responseDoneEventSchema, 'safeParse').mockReturnValueOnce({
+        success: false,
+        error: new Error(secret),
+      } as any);
+      const base = new TestBase();
+
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'response.done',
+          event_id: 'response-invalid',
+          response: { status: 'completed' },
+        }),
+      });
+
+      if (redactModelData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing response done event',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error parsing response done event',
+          expect.any(Error),
+        );
+      }
+    },
+  );
 
   it('sendAudio optionally commits', () => {
     const base = new TestBase();
@@ -577,6 +982,75 @@ describe('OpenAIRealtimeBase helpers', () => {
     expect(approvals[0]?.serverLabel).toBe('s1');
   });
 
+  it('reaches session history when the server omits status', async () => {
+    const { RealtimeSession } = await import('../src/realtimeSession');
+    const { RealtimeAgent } = await import('../src/realtimeAgent');
+
+    const transport = new TestBase();
+    const session = new RealtimeSession(new RealtimeAgent({ name: 'a' }), {
+      transport,
+    });
+    await session.connect({ apiKey: 'test' });
+    const historyEvents: any[][] = [];
+    session.on('history_updated', (history) =>
+      historyEvents.push([...history]),
+    );
+
+    (transport as any)._onMessage({
+      data: JSON.stringify({
+        type: 'conversation.item.added',
+        event_id: 'e1',
+        item: {
+          id: 'u1',
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'hello' }],
+        },
+        previous_item_id: null,
+      }),
+    });
+
+    expect(session.history.map((item) => item.itemId)).toEqual(['u1']);
+    expect(session.history[0]).toMatchObject({ status: 'in_progress' });
+    expect(historyEvents.at(-1)?.map((item) => item.itemId)).toEqual(['u1']);
+  });
+
+  it('normalizes missing statuses and preserves explicit statuses', () => {
+    const base = new TestBase();
+    const updates: any[] = [];
+    base.on('item_update', (item) => updates.push(item));
+
+    const send = (type: string, id: string, status?: string) =>
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type,
+          event_id: `e_${id}`,
+          item: {
+            id,
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'hi' }],
+            ...(status ? { status } : {}),
+          },
+          previous_item_id: null,
+        }),
+      });
+
+    send('conversation.item.added', 'a1');
+    send('conversation.item.done', 'd1');
+    send('conversation.item.retrieved', 'r1');
+    send('conversation.item.done', 'p1', 'in_progress');
+    send('conversation.item.done', 'i1', 'incomplete');
+
+    expect(updates.map((update) => [update.itemId, update.status])).toEqual([
+      ['a1', 'in_progress'],
+      ['d1', 'completed'],
+      ['r1', 'completed'],
+      ['p1', 'in_progress'],
+      ['i1', 'incomplete'],
+    ]);
+  });
+
   it('emits function_call and mcp call updates on output items', () => {
     const base = new TestBase();
     const funcs: any[] = [];
@@ -755,6 +1229,31 @@ describe('OpenAIRealtimeBase helpers', () => {
     });
   });
 
+  it('emits output text delta events', () => {
+    const base = new TestBase();
+    const deltas: any[] = [];
+    base.on('output_text_delta', (delta) => deltas.push(delta));
+
+    (base as any)._onMessage({
+      data: JSON.stringify({
+        type: 'response.output_text.delta',
+        event_id: 'd1',
+        item_id: 'item1',
+        content_index: 0,
+        delta: 'hi',
+        output_index: 0,
+        response_id: 'r1',
+      }),
+    });
+
+    expect(deltas[0]).toMatchObject({
+      type: 'output_text_delta',
+      delta: 'hi',
+      itemId: 'item1',
+      responseId: 'r1',
+    });
+  });
+
   it('emits mcp_tools_listed for completed list tools items', () => {
     const base = new TestBase();
     const listed: any[] = [];
@@ -778,6 +1277,51 @@ describe('OpenAIRealtimeBase helpers', () => {
       tools: [{ name: 'tool', description: 'desc' }],
     });
   });
+
+  it.each([true, false])(
+    'applies tool-data logging policy when MCP tool events fail (%s)',
+    (redactToolData) => {
+      const secret = 'SECRET_MCP_EVENT_VALUE_123';
+      vi.spyOn(logger, 'dontLogToolData', 'get').mockReturnValue(
+        redactToolData,
+      );
+      const base = new TestBase();
+      base.on('mcp_tools_listed', () => {
+        throw new Error(secret);
+      });
+
+      (base as any)._onMessage({
+        data: JSON.stringify({
+          type: 'conversation.item.done',
+          event_id: 'mcp-secret-event',
+          item: {
+            id: 'tools1',
+            type: 'mcp_list_tools',
+            server_label: 'srv',
+            tools: [{ name: 'tool', description: secret }],
+          },
+        }),
+      });
+
+      if (redactToolData) {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error emitting mcp_tools_listed',
+          'object',
+        );
+        expect(
+          JSON.stringify(vi.mocked(logger.error).mock.calls),
+        ).not.toContain(secret);
+      } else {
+        expect(logger.error).toHaveBeenCalledWith(
+          'Error emitting mcp_tools_listed',
+          expect.any(Error),
+          expect.objectContaining({
+            tools: [{ name: 'tool', description: secret }],
+          }),
+        );
+      }
+    },
+  );
 
   it('emits error events when server reports errors', () => {
     const base = new TestBase();

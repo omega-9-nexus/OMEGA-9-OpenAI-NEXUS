@@ -15,6 +15,7 @@ import agentToolRunContextExample from '../../../../../examples/docs/tools/agent
 import mcpLocalServer from '../../../../../examples/docs/tools/mcpLocalServer.ts?raw';
 import codexToolExample from '../../../../../examples/docs/tools/codexTool.ts?raw';
 import codexRunContextThreadExample from '../../../../../examples/docs/tools/codexRunContextThread.ts?raw';
+import programmaticToolCallingExample from '../../../../../examples/docs/tools/programmaticToolCalling.ts?raw';
 
 Tools let an Agent **take actions** – fetch data, call external APIs, execute code, or even use a computer. The JavaScript/TypeScript SDK supports seven categories:
 
@@ -45,6 +46,7 @@ When you use the `OpenAIResponsesModel` you can add the following built‑in too
 | Code Interpreter | `'code_interpreter'` | Run code in a sandboxed environment. |
 | Image generation | `'image_generation'` | Generate images based on text. |
 | Tool search | `'tool_search'` | Load deferred function tools, namespaces, or searchable MCP tools at runtime. |
+| Programmatic Tool Calling | `'programmatic_tool_calling'` | Run model-generated JavaScript that coordinates eligible tools. |
 
 <Code lang="typescript" code={toolsHostedToolsExample} title="Hosted tools" />
 
@@ -52,13 +54,16 @@ The SDK provides helper functions that return hosted tool definitions:
 
 | Helper function | Notes |
 | --- | --- |
-| `webSearchTool(options?)` | JS-friendly options such as `searchContextSize`, `userLocation`, and `filters.allowedDomains`. |
+| `webSearchTool(options?)` | JS-friendly options such as `searchContextSize`, `userLocation`, `filters.allowedDomains`, `searchContentTypes`, and `imageSettings`. |
 | `fileSearchTool(ids, options?)` | Accepts one or more vector store IDs as the first argument, plus options like `maxNumResults`, `includeSearchResults`, `rankingOptions`, and filters. |
 | `codeInterpreterTool(options?)` | Defaults to an auto-managed container when no `container` is provided. |
 | `imageGenerationTool(options?)` | Supports image generation configuration such as `model`, `size`, `quality`, `background`, `inputFidelity`, `inputImageMask`, `moderation`, `outputCompression`, `partialImages`, and output format. |
 | `toolSearchTool(options?)` | Adds the built-in `tool_search` helper. Pair it with deferred function tools or hosted MCP tools that set `deferLoading: true`. Supports hosted execution by default or client execution with `execution: 'client'` plus `execute`. |
+| `programmaticToolCallingTool()` | Enables Programmatic Tool Calling. Pair it with tools whose `allowedCallers` includes `'programmatic'`. |
 
-These helpers map JavaScript/TypeScript-friendly option names to the underlying OpenAI Responses API tool payloads. Refer to the official [OpenAI tools guide](https://developers.openai.com/api/docs/guides/tools) for the full tool schemas and advanced options like ranking options or semantic filters, and the official [Tool search guide](https://developers.openai.com/api/docs/guides/tools-tool-search) for the current built-in tool-search flow and model availability.
+These helpers map JavaScript/TypeScript-friendly option names to the underlying OpenAI Responses API tool payloads. To request image search results, include `'image'` in `webSearchTool({ searchContentTypes })`. Use `imageSettings.maxResults` to request a positive number of images and `imageSettings.caption` to request captions when available. The SDK requests raw web search results whenever `searchContentTypes` includes `'image'` and exposes the returned image URLs and metadata on the web search call item's `providerData.results`.
+
+Refer to the official [OpenAI tools guide](https://developers.openai.com/api/docs/guides/tools) for the full tool schemas and advanced options like ranking options or semantic filters, the official [Web search guide](https://developers.openai.com/api/docs/guides/tools-web-search#image-search-results) for image result fields, the official [Tool search guide](https://developers.openai.com/api/docs/guides/tools-tool-search) for the current built-in tool-search flow and model availability, and the official [Programmatic Tool Calling guide](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling) for model support and wire-level behavior.
 
 ---
 
@@ -142,18 +147,28 @@ You can turn **any** function into a tool with the `tool()` helper.
 | --- | --- | --- |
 | `name` | No | Defaults to the function name (e.g., `get_weather`). |
 | `description` | Yes | Clear, human-readable description shown to the LLM. |
-| `parameters` | Yes | Either a Zod schema or a raw JSON schema object. Zod parameters automatically enable **strict** mode. |
+| `parameters` | Yes | A Zod schema, supported Standard Schema value, or raw JSON Schema object. Validation schemas automatically enable **strict** mode. |
 | `strict` | No | When `true` (default), the SDK returns a model error if the arguments don't validate. Set to `false` for fuzzy matching. |
 | `execute` | Yes | `(args, context, details) => string \| unknown \| Promise<...>` – your business logic. Non-string outputs are serialized for the model. `context` is optional `RunContext`; `details` includes metadata like `toolCall`, `resumeState`, and `signal`. |
-| `errorFunction` | No | Custom handler `(context, error) => string` for transforming internal errors into a user-visible string. |
+| `allowedCallers` | No | Responses-only non-empty list controlling whether the tool can be called directly, programmatically, or both. Use `'direct'`, `'programmatic'`, or both values. |
+| `outputSchema` | No | Responses-only schema for the tool result. A Zod schema constrains the `execute` return type and validates/transforms the runtime result; a raw JSON schema describes the wire contract only. |
+| `errorFunction` | No | Custom handler `(context, error, details) => result` for transforming internal errors into a model-visible result. When `outputSchema` is set, the result must satisfy that schema. The default handler is disabled so the original error is rethrown. |
 | `timeoutMs` | No | Per-call timeout in milliseconds. Must be greater than 0 and less than or equal to `2147483647`. |
-| `timeoutBehavior` | No | Timeout mode: `error_as_result` (default) returns a model-visible timeout message, and `raise_exception` throws `ToolTimeoutError`. |
-| `timeoutErrorFunction` | No | Custom handler `(context, timeoutError) => string` for timeout output when `timeoutBehavior` is `error_as_result`. |
+| `timeoutBehavior` | No | Timeout mode: `error_as_result` returns a model-visible result, and `raise_exception` throws `ToolTimeoutError`. The default is `error_as_result` without `outputSchema` and `raise_exception` with it. |
+| `timeoutErrorFunction` | No | Custom handler `(context, timeoutError, details) => result` for `error_as_result`. When `outputSchema` is set, this handler is required and its result must satisfy the schema. |
 | `customDataExtractor` | No | Callback `(context) => Record<string, unknown> \| null \| undefined` for attaching SDK-only metadata to the emitted `RunToolCallOutputItem.customData`. This data is not sent back to the model. |
 | `needsApproval` | No | Require human approval before execution. See the [human-in-the-loop guide](/openai-agents-js/guides/human-in-the-loop). |
 | `isEnabled` | No | Conditionally expose the tool per run; accepts a boolean or predicate. |
 | `inputGuardrails` | No | Guardrails that run before the tool executes; can reject or throw. See [Guardrails](/openai-agents-js/guides/guardrails#tool-guardrails). |
 | `outputGuardrails` | No | Guardrails that run after the tool executes; can reject or throw. See [Guardrails](/openai-agents-js/guides/guardrails#tool-guardrails). |
+
+#### Conditional tool availability
+
+Use `isEnabled` for request-scoped capability visibility, environment-specific availability, feature flags, or experiments. The runner evaluates the predicate while preparing the model-visible tool set for the current turn.
+
+`isEnabled` does not replace authorization that depends on the tool arguments or the resource being accessed, because the predicate runs before the model produces those arguments. Enforce argument- and resource-level authorization inside `execute`, or add [tool input guardrails](/openai-agents-js/guides/guardrails#tool-guardrails) and [approvals](/openai-agents-js/guides/human-in-the-loop) when appropriate. MCP servers must authorize their own protected operations. See [Context management](/openai-agents-js/guides/context#use-local-context-for-capability-visibility) for a pattern that applies one application policy across function tools, local MCP tools, and handoffs.
+
+Supported Standard Schema parameters are converted to JSON Schema for the model and validated locally before `execute` runs. The validation output type, including library transforms and defaults, becomes the inferred `execute` argument type. See [Schema validation](/openai-agents-js/guides/schemas) for a Valibot example and current limitations.
 
 #### SDK-only custom data
 
@@ -163,9 +178,10 @@ Use `customDataExtractor` when your application needs renderer hints, internal I
 
 Use `timeoutMs` to bound each function tool invocation.
 
-- `timeoutBehavior: 'error_as_result'` (default) returns `Tool '<name>' timed out after <timeoutMs>ms.` to the model.
+- `timeoutBehavior: 'error_as_result'` returns `Tool '<name>' timed out after <timeoutMs>ms.` to the model. This is the default when `outputSchema` is not set.
 - `timeoutBehavior: 'raise_exception'` throws [`ToolTimeoutError`](/openai-agents-js/openai/agents-core/classes/tooltimeouterror), which you can catch as part of [run exceptions](/openai-agents-js/guides/running-agents#exceptions).
 - `timeoutErrorFunction` lets you customize timeout text in `error_as_result` mode.
+- When `outputSchema` is set, the default changes to `raise_exception`. Using `error_as_result` requires a `timeoutErrorFunction` that returns a schema-compatible value.
 - Timeouts abort `details.signal`, so long-running tools can stop promptly when they listen for cancellation.
 
 If you invoke a function tool directly, use [`invokeFunctionTool`](/openai-agents-js/openai/agents/functions/invokefunctiontool) to enforce the same timeout behavior as normal agent runs.
@@ -207,6 +223,7 @@ When you use tool search:
 - Leave `modelSettings.toolChoice` on `'auto'`. The SDK rejects forcing the built-in `tool_search` tool or a deferred function tool by name.
 - Hosted execution is the default. If you set `toolSearchTool({ execution: 'client', execute })`, the standard `run()` loop only supports the built-in `{ paths: string[] }` client query shape; custom client-side schemas require your own Responses loop.
 - A namespace can mix immediate and deferred members. Immediate members stay callable without tool search, while deferred members in the same namespace are loaded on demand.
+- Tool discovery belongs to the Agent that performed the search and does not transfer through a handoff. The SDK preserves discovery for the same logical Agent across history or Session replay when that Agent's name is unique in the run graph. Missing or ambiguous ownership requires a new search, so give Agents unique names when persisted discovery must survive reconstruction.
 - Deferred function tools and `toolNamespace()` are Responses-only. Chat Completions rejects them, and the AI SDK adapter does not support deferred Responses tool-loading flows.
 
 ---
@@ -225,11 +242,11 @@ Under the hood the SDK:
 - Runs the sub‑agent with that input when the tool is called.
 - Returns either the last message or the output extracted by `customOutputExtractor`.
 
-When you run an agent as a tool, Agents SDK creates a runner with the default settings and run the agent with it within the function execution. If you want to provide any properties of `runConfig` or `runOptions`, you can pass them to the `asTool()` method to customize the runner's behavior.
+When an agent runs as a tool, the Agents SDK creates a `Runner` and uses that runner to execute the agent within the function-tool call. Pass `runConfig` to configure the nested runner and `runOptions` to configure the nested run.
 
 You can also set `needsApproval` and `isEnabled` on the agent tool via `asTool()` options to integrate with human‑in‑the‑loop flows and conditional tool availability.
 
-Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the current `Agent.asTool()` invocation. In that callback the result always comes from `Agent.asTool()`, so `agentToolInvocation` is always defined and exposes `toolName`, `toolCallId`, and `toolArguments`. Use `result.runContext` for the regular app context and `toolInput`. This metadata is scoped to the current nested invocation and is not serialized into `RunState`.
+Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the current `Agent.asTool()` invocation. In that callback the result always comes from `Agent.asTool()`, so `agentToolInvocation` is always defined and exposes `toolName`, `toolCallId`, and `toolArguments`. Use `result.runContext.context` for the application context. With the default single-`input` schema, `result.runContext.toolInput` is undefined; use `result.agentToolInvocation.toolArguments` to read the invocation arguments instead. When you configure custom `parameters` or an `inputBuilder`, `result.runContext.toolInput` contains the captured structured arguments. The `agentToolInvocation` metadata is scoped to the current nested invocation and is not serialized into `RunState`.
 
 <Code
   lang="typescript"
@@ -239,6 +256,7 @@ Inside `customOutputExtractor`, use `result.agentToolInvocation` to inspect the 
 
 Advanced structured-input options for `agent.asTool()`:
 
+- `parameters`: replaces the default `{ input: string }` shape with a Zod schema, supported Standard Schema value, or raw JSON Schema.
 - `inputBuilder`: maps structured tool args to the nested agent input payload.
 - `includeInputSchema`: includes the input JSON schema in the nested run for stronger schema-aware behavior.
 - `resumeState`: controls context reconciliation strategy when resuming nested serialized `RunState`: `'merge'` (default) merges live approval/context state into the serialized state, `'replace'` uses the current run context instead, and `'preferSerialized'` resumes with the serialized context unchanged.
@@ -314,6 +332,46 @@ Run-context thread reuse example:
 
 ---
 
+## Programmatic Tool Calling
+
+Programmatic Tool Calling lets a supported Responses model generate JavaScript that coordinates several tool calls inside a hosted execution environment. Your application still executes client-owned tools, so existing validation, permissions, approvals, guardrails, and side effects continue to apply.
+
+<Code
+  lang="typescript"
+  code={programmaticToolCallingExample}
+  title="Programmatic Tool Calling"
+/>
+
+Setup has two parts:
+
+1. Add `programmaticToolCallingTool()` to the agent.
+2. Set `allowedCallers` on each tool that the generated program may call.
+
+| `allowedCallers` | Behavior |
+| --- | --- |
+| Omitted or `['direct']` | The model can call the tool directly. |
+| `['programmatic']` | Only the generated program can call the tool. |
+| `['direct', 'programmatic']` | Either the model or the generated program can call the tool. |
+
+The SDK supports programmatic callers for tools created with `tool()`, local or hosted `shellTool()`, `applyPatchTool()`, `hostedMcpTool()`, and `codeInterpreterTool()`.
+
+The SDK validates the configuration before sending a request. A programmatic-only tool requires `programmaticToolCallingTool()`. The helper also requires at least one eligible tool unless the request includes tool search or a stored prompt that can provide one.
+
+Use `outputSchema` when a function tool must return structured data. A Zod schema constrains the `execute` return type and validates and transforms the runtime result. A raw JSON schema describes the wire contract but does not add SDK-side result validation. An invalid Zod result raises `InvalidToolOutputError`.
+
+Structured outputs also change failure handling:
+
+- The default `errorFunction` is disabled, so execution errors are rethrown. A custom handler must return a value compatible with `outputSchema`.
+- The default timeout behavior becomes `'raise_exception'`.
+- To use `'error_as_result'`, provide a `timeoutErrorFunction` whose return value satisfies `outputSchema`.
+- A value substituted by an output guardrail must also satisfy `outputSchema`.
+
+Programmatic Tool Calling is Responses-only. Chat Completions, Voice agents, and the AI SDK model adapter reject these options. When an eligible tool is deferred, tool search must load it before a later generated program can call it.
+
+See [`examples/tools/programmatic-tool-calling.ts`](https://github.com/openai/openai-agents-js/tree/main/examples/tools/programmatic-tool-calling.ts) for a complete example.
+
+---
+
 ## Tool strategy and best practices
 
 ### Tool use behavior
@@ -325,7 +383,7 @@ Refer to the [Agents guide](/openai-agents-js/guides/agents#forcing-tool-use) fo
 ### Best practices
 
 - **Short, explicit descriptions** – describe _what_ the tool does _and when to use it_.
-- **Validate inputs** – use Zod schemas for strict JSON validation where possible.
+- **Validate inputs** – use Zod or supported Standard Schema values for strict JSON validation where possible.
 - **Avoid side‑effects in error handlers** – `errorFunction` should return a helpful string, not throw.
 - **One responsibility per tool** – small, composable tools lead to better model reasoning.
 

@@ -1,5 +1,6 @@
 import { UserError } from '../../errors';
 import type { Model, ModelSettings } from '../../model';
+import type { Span, Trace } from '../../tracing';
 import { dir } from '../entries';
 import { normalizeRelativePath, type Manifest } from '../manifest';
 import { withSandboxSpan } from '../runtime/spans';
@@ -39,6 +40,14 @@ export type MemoryGenerateConfig = {
   phaseOneModelSettings?: ModelSettings;
   phaseTwoModel?: string | Model;
   phaseTwoModelSettings?: ModelSettings;
+  /**
+   * Maximum model turns for the separate phase-two consolidation run. Defaults
+   * to 500; the outer Runner's turn limit does not apply to this run.
+   * This is not a time, token, or spending limit. On exhaustion, the memory
+   * manager logs the failure without recording a successful selection.
+   * Earlier tool writes are not rolled back.
+   */
+  phaseTwoMaxTurns?: number;
   extraPrompt?: string;
   model?: string | Model;
   instructions?: string;
@@ -103,7 +112,7 @@ class MemoryCapability extends Capability {
     return manifest;
   }
 
-  override async instructions(_manifest: Manifest): Promise<string | null> {
+  override async instructions(manifest: Manifest): Promise<string | null> {
     if (this.read === null) {
       return null;
     }
@@ -114,6 +123,7 @@ class MemoryCapability extends Capability {
         session,
         runAs: this._runAs,
         store: this.store,
+        tracingParent: this._tracingParent,
       }).hydrateFromStore(this.layout.memoriesDir);
     }
     const memorySummary = await this.readMemorySummary(session);
@@ -122,7 +132,7 @@ class MemoryCapability extends Capability {
     }
 
     return renderMemoryReadPrompt({
-      memoryDir: this.layout.memoriesDir,
+      memoryDir: this.modelResourcePath(manifest, this.layout.memoriesDir),
       memorySummary,
       liveUpdate: Boolean(this.read.liveUpdate),
     });
@@ -154,6 +164,7 @@ class MemoryCapability extends Capability {
               runAs: this._runAs,
               maxBytes: MEMORY_SUMMARY_MAX_BYTES,
             } satisfies ReadFileArgs),
+          this._tracingParent,
         );
         return normalizeMemorySummaryPayload(payload);
       } catch (error) {
@@ -174,6 +185,7 @@ class MemoryCapability extends Capability {
         session,
         path,
         runAs: this._runAs,
+        tracingParent: this._tracingParent,
       });
     }
 
@@ -233,6 +245,7 @@ function normalizeGenerateConfig(
       phaseOneModelSettings: DEFAULT_MEMORY_MODEL_SETTINGS,
       phaseTwoModel: DEFAULT_PHASE_TWO_MODEL,
       phaseTwoModelSettings: DEFAULT_MEMORY_MODEL_SETTINGS,
+      phaseTwoMaxTurns: 500,
     };
   }
   rejectKnownSnakeCaseConfigKeys(
@@ -243,6 +256,7 @@ function normalizeGenerateConfig(
       'phase_one_model_settings',
       'phase_two_model',
       'phase_two_model_settings',
+      'phase_two_max_turns',
       'extra_prompt',
     ],
     'memory generate config',
@@ -279,6 +293,7 @@ function normalizeGenerateConfig(
     phaseTwoModel: phaseTwoModel ?? DEFAULT_PHASE_TWO_MODEL,
     phaseOneModelSettings,
     phaseTwoModelSettings,
+    phaseTwoMaxTurns: config.phaseTwoMaxTurns ?? 500,
     ...(extraPrompt ? { extraPrompt } : {}),
   };
 }
@@ -375,6 +390,7 @@ async function readMemorySummaryWithShell(args: {
   session: SandboxSessionLike;
   path: string;
   runAs?: string;
+  tracingParent?: Span<any> | Trace;
 }): Promise<string | null> {
   const command = [
     `if [ -f ${shellQuote(args.path)} ]; then`,
@@ -397,6 +413,7 @@ async function readMemorySummaryWithShell(args: {
         maxOutputTokens: 20_000,
         runAs: args.runAs,
       } satisfies ExecCommandArgs),
+    args.tracingParent,
   );
 
   const begin = output.indexOf(MEMORY_BEGIN_MARKER);

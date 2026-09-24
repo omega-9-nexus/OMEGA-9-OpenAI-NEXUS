@@ -1,5 +1,254 @@
 # @openai/agents-extensions
 
+## 0.18.0
+
+### Patch Changes
+
+- a0f48ff: fix: Preserve the requested working directory for Cloudflare and Runloop shell command lists and stop execution if the directory transition fails.
+- Updated dependencies [b665b0e]
+- Updated dependencies [19d0b5f]
+- Updated dependencies [064fcb2]
+  - @openai/agents-core@0.18.0
+
+## 0.17.2
+
+### Patch Changes
+
+- Updated dependencies [8d1f019]
+  - @openai/agents-core@0.17.2
+
+## 0.17.1
+
+### Patch Changes
+
+- 9be3e39: fix: prevent sandbox Git repository inputs from being interpreted as host Git options.
+- e6c3663: Decode sandbox PTY output with a streaming decoder so multi-byte UTF-8 characters split across WebSocket frames are no longer corrupted
+- 49b3b34: fix: retain final PTY output until collection completes
+- 85e6304: refactor: organize AI SDK message conversion and its tests without changing adapter behavior.
+- a9e3214: fix: bound WebSocket startup cleanup, settle acquired PTY resources, and stabilize local PTY exit regression coverage
+- Updated dependencies [dd1becb]
+- Updated dependencies [0b94437]
+- Updated dependencies [d7ed6b2]
+- Updated dependencies [b09622f]
+- Updated dependencies [6721ccd]
+- Updated dependencies [c15c3ac]
+- Updated dependencies [3261264]
+- Updated dependencies [9be3e39]
+- Updated dependencies [b4fa898]
+- Updated dependencies [8e862b3]
+- Updated dependencies [05e5851]
+- Updated dependencies [0b949bc]
+- Updated dependencies [c0a6718]
+- Updated dependencies [b1a41cf]
+- Updated dependencies [5c3c3b4]
+- Updated dependencies [cd5a2c8]
+- Updated dependencies [e668ea1]
+- Updated dependencies [eb690a4]
+- Updated dependencies [c3bfb2c]
+- Updated dependencies [d364ef2]
+- Updated dependencies [0035d33]
+- Updated dependencies [d19101e]
+- Updated dependencies [a9e3214]
+- Updated dependencies [92d1d9c]
+- Updated dependencies [2dc21b6]
+  - @openai/agents-core@0.17.1
+
+## 0.17.0
+
+### Patch Changes
+
+- Updated dependencies [33fe55c]
+  - @openai/agents-core@0.17.0
+
+## 0.16.1
+
+### Patch Changes
+
+- 2896600: feat: add run-scoped sandbox working directories
+- b93163b: feat: add Modal sandbox CPU and memory options
+- e3aaeea: fix: require raster signatures for view_image output
+- Updated dependencies [2896600]
+- Updated dependencies [acedac3]
+- Updated dependencies [b93163b]
+- Updated dependencies [8ece061]
+- Updated dependencies [937fb98]
+- Updated dependencies [861ba39]
+- Updated dependencies [f4bd821]
+- Updated dependencies [51fb859]
+- Updated dependencies [e3aaeea]
+  - @openai/agents-core@0.16.1
+
+## 0.16.0
+
+### Minor Changes
+
+- b727790: feat: add scripted model, sandbox session, and Realtime testing utilities
+
+### Patch Changes
+
+- 34bd6a5: fix: Forward function-tool strict settings through the AI SDK adapter.
+- aa6dd2d: feat: support Standard Schema tool inputs and structured agent outputs
+- Updated dependencies [bedb045]
+- Updated dependencies [442cedb]
+- Updated dependencies [ede1fb9]
+- Updated dependencies [f639953]
+- Updated dependencies [e2cbca8]
+- Updated dependencies [c5eda7e]
+- Updated dependencies [d4ef614]
+- Updated dependencies [77343dd]
+- Updated dependencies [b727790]
+- Updated dependencies [200c20e]
+- Updated dependencies [85a5ddb]
+- Updated dependencies [d385c10]
+- Updated dependencies [aa6dd2d]
+- Updated dependencies [d7fd0cf]
+- Updated dependencies [26bc638]
+  - @openai/agents-core@0.16.0
+
+## 0.15.0
+
+### Patch Changes
+
+- 432b1e3: feat: #630 support PDF file inputs in the AI SDK adapter
+- 4fb5efd: fix(extensions): forward AI SDK prompt cache retention
+- daefc63: fix: preserve complete AI SDK response text and item ordering (#1593)
+- c43354a: fix: align Twilio playback ownership and recover missing input silence
+- 512f340: test: enforce silent unit test output
+- b397b9d: fix: redact Modal inline mount credential failures
+- 066a03c: fix: restrict sandbox mount credentials and preserve final local process output
+- db484f6: fix: transform complete AI SDK text within tool boundaries
+- c7a91e6: feat: preserve raw provider usage payloads on request
+- Updated dependencies [00def07]
+- Updated dependencies [d1c585d]
+- Updated dependencies [ba85cda]
+- Updated dependencies [daefc63]
+- Updated dependencies [2ce5c25]
+- Updated dependencies [398a592]
+- Updated dependencies [75af3ee]
+- Updated dependencies [1f617f9]
+- Updated dependencies [442cfe3]
+- Updated dependencies [d308e1d]
+- Updated dependencies [09d5065]
+- Updated dependencies [41f5011]
+- Updated dependencies [81e0066]
+- Updated dependencies [c122399]
+- Updated dependencies [5b5a7cb]
+- Updated dependencies [9b97dd2]
+- Updated dependencies [8249c45]
+- Updated dependencies [e006790]
+- Updated dependencies [512f340]
+- Updated dependencies [066a03c]
+- Updated dependencies [b7cb351]
+- Updated dependencies [d48b2b0]
+- Updated dependencies [96201ba]
+- Updated dependencies [c7a91e6]
+  - @openai/agents-core@0.15.0
+
+## 0.14.3
+
+### Patch Changes
+
+- 6e32cdd: fix: preserve streamed reasoning provider metadata across events
+- 15ac711: fix: resolve ambiguous tool and handoff names consistently with a warning by default and an opt-in error policy, including owner-scoped approvals for nested agents
+- 92a0809: fix: enforce sandbox output budgets across core and extension providers
+- Updated dependencies [31bc820]
+- Updated dependencies [90781d8]
+- Updated dependencies [08169df]
+- Updated dependencies [1154aa0]
+- Updated dependencies [15ac711]
+- Updated dependencies [59fa3fc]
+- Updated dependencies [2d5d040]
+- Updated dependencies [427331f]
+- Updated dependencies [4bb80e4]
+- Updated dependencies [78f8581]
+- Updated dependencies [b4a90f9]
+- Updated dependencies [9416c96]
+- Updated dependencies [f431475]
+- Updated dependencies [9cbba54]
+- Updated dependencies [0f9b12e]
+- Updated dependencies [92a0809]
+- Updated dependencies [1eaa425]
+  - @openai/agents-core@0.14.3
+
+## 0.14.2
+
+### Patch Changes
+
+- 0134edc: fix: reject ephemeral manifest paths during sandbox archive hydration
+- 25e1cf0: feat: preserve sandbox environment secret references
+- Updated dependencies [e8de524]
+- Updated dependencies [b4b8b21]
+- Updated dependencies [7255289]
+- Updated dependencies [25e1cf0]
+  - @openai/agents-core@0.14.2
+
+## 0.14.1
+
+### Patch Changes
+
+- 73abbdc: fix: support native Windows host paths in sandbox path grants (#1537)
+- Updated dependencies [e4158f1]
+- Updated dependencies [73abbdc]
+- Updated dependencies [48094d0]
+- Updated dependencies [58e3a43]
+  - @openai/agents-core@0.14.1
+
+## 0.14.0
+
+### Minor Changes
+
+- 67e9733: feat: disable sensitive model and tool data logging by default with a programmatic opt-in
+
+### Patch Changes
+
+- 929160b: feat: add Vercel S3 bucket mount support
+- f7771c1: feat: add default task and turn tracing with a per-run opt-out
+- b0aaeec: fix: preserve AI SDK v3 image tool outputs as image URLs, data, and file IDs
+- 02ef342: feat: add Programmatic Tool Calling with caller-aware replay, runtime-validated Zod outputs, configuration preflight, examples, and explicit unsupported-adapter errors
+- b04baf0: fix(ai-sdk): flush the pending assistant message before user and system turns
+
+  Provider-executed tool search folds its result into the in-progress assistant message and leaves it pending (no flush). The `user` and `system` message branches in `itemsToLanguageV2Messages` did not flush that pending assistant message before pushing their own, so a server tool-search turn followed by a new user turn emitted the assistant message last — the request ended on an assistant message and Anthropic rejected it as an unintended prefill. Route all turn-boundary branches through a shared `flushCurrentAssistantMessage()` helper so the pending assistant is always flushed first.
+
+- e8a4ffa: fix: support AI SDK v4 models and AI SDK 7 peers (#1499)
+- c939119: fix: preserve refusal messages in AI SDK history
+- fa7c36f: fix: honor sensitive logging flags across runtime error and payload paths
+- a3092ca: fix: distinguish missing sandbox paths from inaccessible files and provider failures
+- d601be6: fix: pin and verify rclone sandbox installs
+- Updated dependencies [f7771c1]
+- Updated dependencies [457166e]
+- Updated dependencies [b907917]
+- Updated dependencies [02ef342]
+- Updated dependencies [b45fd21]
+- Updated dependencies [efdd60e]
+- Updated dependencies [e4f3293]
+- Updated dependencies [fa7c36f]
+- Updated dependencies [67e9733]
+- Updated dependencies [a3092ca]
+- Updated dependencies [68cc86b]
+- Updated dependencies [4461a35]
+- Updated dependencies [84aed6e]
+  - @openai/agents-core@0.14.0
+
+## 0.13.5
+
+### Patch Changes
+
+- 2437c35: feat: add AI SDK provider-executed tool search support (#1479)
+- 72ca4bc: fix: correlate streamed text deltas with completed output items (#1484)
+- f86acf5: chore: bump E2B version
+- Updated dependencies [2437c35]
+- Updated dependencies [72ca4bc]
+- Updated dependencies [f1ae0b4]
+  - @openai/agents-core@0.13.5
+
+## 0.13.4
+
+### Patch Changes
+
+- 6c12d5c: fix: concatenate all text parts in AI SDK non-streaming responses instead of keeping only the first
+- Updated dependencies [a1670ce]
+  - @openai/agents-core@0.13.4
+
 ## 0.13.3
 
 ### Patch Changes

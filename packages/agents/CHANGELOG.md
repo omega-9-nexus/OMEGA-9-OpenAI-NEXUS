@@ -1,5 +1,293 @@
 # @openai/agents
 
+## 0.18.0
+
+### Patch Changes
+
+- a3a9215: feat: support the image generation tool action option
+- Updated dependencies [f3bfca2]
+- Updated dependencies [b665b0e]
+- Updated dependencies [a3a9215]
+- Updated dependencies [19d0b5f]
+- Updated dependencies [064fcb2]
+  - @openai/agents-realtime@0.18.0
+  - @openai/agents-core@0.18.0
+  - @openai/agents-openai@0.18.0
+
+## 0.17.2
+
+### Patch Changes
+
+- Updated dependencies [8d1f019]
+  - @openai/agents-core@0.17.2
+  - @openai/agents-openai@0.17.2
+  - @openai/agents-realtime@0.17.2
+
+## 0.17.1
+
+### Patch Changes
+
+- Updated dependencies [dd1becb]
+- Updated dependencies [0b94437]
+- Updated dependencies [d7ed6b2]
+- Updated dependencies [b09622f]
+- Updated dependencies [6721ccd]
+- Updated dependencies [c15c3ac]
+- Updated dependencies [3261264]
+- Updated dependencies [9be3e39]
+- Updated dependencies [b4fa898]
+- Updated dependencies [8e862b3]
+- Updated dependencies [4351bd1]
+- Updated dependencies [c25fede]
+- Updated dependencies [05e5851]
+- Updated dependencies [0b949bc]
+- Updated dependencies [c0a6718]
+- Updated dependencies [b1a41cf]
+- Updated dependencies [5c3c3b4]
+- Updated dependencies [02720cd]
+- Updated dependencies [cd5a2c8]
+- Updated dependencies [e668ea1]
+- Updated dependencies [5e999b5]
+- Updated dependencies [b55e89f]
+- Updated dependencies [eb690a4]
+- Updated dependencies [a8422bf]
+- Updated dependencies [c242bfb]
+- Updated dependencies [a690858]
+- Updated dependencies [c3bfb2c]
+- Updated dependencies [8a98743]
+- Updated dependencies [82d6b59]
+- Updated dependencies [b0bc62d]
+- Updated dependencies [d364ef2]
+- Updated dependencies [6b555c8]
+- Updated dependencies [4b539bb]
+- Updated dependencies [0035d33]
+- Updated dependencies [d19101e]
+- Updated dependencies [a9e3214]
+- Updated dependencies [92d1d9c]
+- Updated dependencies [2dc21b6]
+- Updated dependencies [ffaaba6]
+  - @openai/agents-core@0.17.1
+  - @openai/agents-openai@0.17.1
+  - @openai/agents-realtime@0.17.1
+
+## 0.17.0
+
+### Patch Changes
+
+- Updated dependencies [33fe55c]
+- Updated dependencies [d80736a]
+  - @openai/agents-core@0.17.0
+  - @openai/agents-openai@0.17.0
+  - @openai/agents-realtime@0.17.0
+
+## 0.16.1
+
+### Patch Changes
+
+- Updated dependencies [2896600]
+- Updated dependencies [acedac3]
+- Updated dependencies [b93163b]
+- Updated dependencies [8ece061]
+- Updated dependencies [937fb98]
+- Updated dependencies [861ba39]
+- Updated dependencies [f4bd821]
+- Updated dependencies [51fb859]
+- Updated dependencies [e3aaeea]
+  - @openai/agents-core@0.16.1
+  - @openai/agents-openai@0.16.1
+  - @openai/agents-realtime@0.16.1
+
+## 0.16.0
+
+### Minor Changes
+
+- b727790: feat: add scripted model, sandbox session, and Realtime testing utilities
+
+### Patch Changes
+
+- c5eda7e: feat: allow model-input filters to preserve item identity
+- aa6dd2d: feat: support Standard Schema tool inputs and structured agent outputs
+- Updated dependencies [bedb045]
+- Updated dependencies [2918ec0]
+- Updated dependencies [442cedb]
+- Updated dependencies [70a766e]
+- Updated dependencies [ede1fb9]
+- Updated dependencies [d85dd2c]
+- Updated dependencies [f639953]
+- Updated dependencies [e2cbca8]
+- Updated dependencies [c5eda7e]
+- Updated dependencies [d4ef614]
+- Updated dependencies [77343dd]
+- Updated dependencies [b727790]
+- Updated dependencies [200c20e]
+- Updated dependencies [85a5ddb]
+- Updated dependencies [d385c10]
+- Updated dependencies [aa6dd2d]
+- Updated dependencies [d7fd0cf]
+- Updated dependencies [26bc638]
+- Updated dependencies [95f19d6]
+  - @openai/agents-core@0.16.0
+  - @openai/agents-realtime@0.16.0
+  - @openai/agents-openai@0.16.0
+
+## 0.15.0
+
+### Minor Changes
+
+- 442cfe3: feat: require OpenAI Node SDK v7.2 or later
+- 41f5011: feat: switch the default OpenAI model to gpt-5.6-luna when no model is explicitly configured
+
+### Patch Changes
+
+- 75af3ee: feat: add durable pending input to resumable run state
+- Updated dependencies [00def07]
+- Updated dependencies [d1c585d]
+- Updated dependencies [ba85cda]
+- Updated dependencies [daefc63]
+- Updated dependencies [2ce5c25]
+- Updated dependencies [1d454ba]
+- Updated dependencies [398a592]
+- Updated dependencies [8554f7f]
+- Updated dependencies [fb73edd]
+- Updated dependencies [7f8140d]
+- Updated dependencies [75af3ee]
+- Updated dependencies [1f617f9]
+- Updated dependencies [442cfe3]
+- Updated dependencies [3743a7d]
+- Updated dependencies [460c892]
+- Updated dependencies [d308e1d]
+- Updated dependencies [49fe593]
+- Updated dependencies [09d5065]
+- Updated dependencies [41f5011]
+- Updated dependencies [81e0066]
+- Updated dependencies [1a3d6e6]
+- Updated dependencies [c122399]
+- Updated dependencies [5b5a7cb]
+- Updated dependencies [e57768b]
+- Updated dependencies [9b97dd2]
+- Updated dependencies [8249c45]
+- Updated dependencies [e006790]
+- Updated dependencies [512f340]
+- Updated dependencies [21ec503]
+- Updated dependencies [f7aca85]
+- Updated dependencies [066a03c]
+- Updated dependencies [b7cb351]
+- Updated dependencies [d48b2b0]
+- Updated dependencies [055de13]
+- Updated dependencies [96201ba]
+- Updated dependencies [c7a91e6]
+  - @openai/agents-core@0.15.0
+  - @openai/agents-openai@0.15.0
+  - @openai/agents-realtime@0.15.0
+
+## 0.14.3
+
+### Patch Changes
+
+- 31bc820: feat: add idempotent session history transactions
+- 15ac711: fix: resolve ambiguous tool and handoff names consistently with a warning by default and an opt-in error policy, including owner-scoped approvals for nested agents
+- 78f8581: fix: preserve inline compaction items across turns
+- Updated dependencies [31bc820]
+- Updated dependencies [90781d8]
+- Updated dependencies [08169df]
+- Updated dependencies [1154aa0]
+- Updated dependencies [00bfb9d]
+- Updated dependencies [15ac711]
+- Updated dependencies [59fa3fc]
+- Updated dependencies [2d5d040]
+- Updated dependencies [427331f]
+- Updated dependencies [4bb80e4]
+- Updated dependencies [a94f376]
+- Updated dependencies [78f8581]
+- Updated dependencies [c727ef3]
+- Updated dependencies [b4a90f9]
+- Updated dependencies [eb59cd6]
+- Updated dependencies [9416c96]
+- Updated dependencies [73cce94]
+- Updated dependencies [f431475]
+- Updated dependencies [9cbba54]
+- Updated dependencies [0f9b12e]
+- Updated dependencies [92a0809]
+- Updated dependencies [1eaa425]
+  - @openai/agents-core@0.14.3
+  - @openai/agents-realtime@0.14.3
+  - @openai/agents-openai@0.14.3
+
+## 0.14.2
+
+### Patch Changes
+
+- 525417d: docs: align text, sandbox, and realtime agent documentation
+- Updated dependencies [a835a59]
+- Updated dependencies [e8de524]
+- Updated dependencies [b4b8b21]
+- Updated dependencies [7255289]
+- Updated dependencies [25e1cf0]
+  - @openai/agents-realtime@0.14.2
+  - @openai/agents-core@0.14.2
+  - @openai/agents-openai@0.14.2
+
+## 0.14.1
+
+### Patch Changes
+
+- 58e3a43: fix: export lifecycle hook and agent tool helper types (#1534)
+- Updated dependencies [e4158f1]
+- Updated dependencies [73abbdc]
+- Updated dependencies [48094d0]
+- Updated dependencies [58e3a43]
+  - @openai/agents-core@0.14.1
+  - @openai/agents-openai@0.14.1
+  - @openai/agents-realtime@0.14.1
+
+## 0.14.0
+
+### Minor Changes
+
+- 67e9733: feat: disable sensitive model and tool data logging by default with a programmatic opt-in
+
+### Patch Changes
+
+- 02ef342: feat: add Programmatic Tool Calling with caller-aware replay, runtime-validated Zod outputs, configuration preflight, examples, and explicit unsupported-adapter errors
+- Updated dependencies [f7771c1]
+- Updated dependencies [457166e]
+- Updated dependencies [b907917]
+- Updated dependencies [02ef342]
+- Updated dependencies [b45fd21]
+- Updated dependencies [efdd60e]
+- Updated dependencies [e4f3293]
+- Updated dependencies [fa7c36f]
+- Updated dependencies [67e9733]
+- Updated dependencies [a3092ca]
+- Updated dependencies [68cc86b]
+- Updated dependencies [4461a35]
+- Updated dependencies [84aed6e]
+  - @openai/agents-core@0.14.0
+  - @openai/agents-openai@0.14.0
+  - @openai/agents-realtime@0.14.0
+
+## 0.13.5
+
+### Patch Changes
+
+- 7344ce7: docs: clarify sandbox client support on Windows
+- Updated dependencies [2437c35]
+- Updated dependencies [72ca4bc]
+- Updated dependencies [f1ae0b4]
+  - @openai/agents-core@0.13.5
+  - @openai/agents-openai@0.13.5
+  - @openai/agents-realtime@0.13.5
+
+## 0.13.4
+
+### Patch Changes
+
+- Updated dependencies [db1fe16]
+- Updated dependencies [a1670ce]
+  - @openai/agents-openai@0.13.4
+  - @openai/agents-core@0.13.4
+  - @openai/agents-realtime@0.13.4
+
 ## 0.13.3
 
 ### Patch Changes

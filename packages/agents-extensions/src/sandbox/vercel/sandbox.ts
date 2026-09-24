@@ -1,8 +1,12 @@
 import { UserError } from '@openai/agents-core';
 import { loadEnv } from '@openai/agents-core/_shims';
 import {
+  cloneManifest,
+  Environment,
+  isMount,
   Manifest,
   SandboxLifecycleError,
+  SandboxMountError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
   normalizeSandboxClientCreateArgs,
@@ -11,25 +15,40 @@ import {
   type SandboxClientOptions,
   type SandboxArchiveLimits,
   type SandboxConcurrencyLimits,
+  type MaterializeEntryArgs,
+  type S3Mount,
   type SandboxSessionSerializationOptions,
+  type SandboxPreservedSessionReuseOptions,
   type SandboxSessionState,
   type WorkspaceArchiveData,
   type WorkspaceArchiveOptions,
 } from '@openai/agents-core/sandbox';
 import {
   assertCoreSnapshotUnsupported,
+  assertRemoteSandboxSessionStateCanResume,
   assertSandboxManifestMetadataSupported,
   assertRunAsUnsupported,
+  cloneManifestWithoutMountEntries,
   cloneManifestWithRoot,
-  deserializeRemoteSandboxSessionStateValues,
+  rehydrateRemoteSandboxSessionStateValues,
   decodeNativeSnapshotRef,
   encodeNativeSnapshotRef,
+  hydrateRemoteWorkspaceTar,
   materializeEnvironment,
+  mergeManifestEntryDelta,
+  MOUNT_MANIFEST_METADATA_SUPPORT,
   posixDirname,
+  persistRemoteWorkspaceTar,
   providerErrorDetails,
   providerErrorMessage,
+  prepareManifestMounts,
+  resolveRemoteSandboxEffectivePath,
+  resolveSandboxAbsolutePath,
+  resolveSandboxRelativePath,
   shellQuote,
   serializeRemoteSandboxSessionState,
+  isRemoteSandboxSessionStateUnsafe,
+  markRemoteSandboxSessionStateUnsafe,
   toUint8Array,
   readOptionalBoolean,
   readOptionalNumber,
@@ -40,18 +59,63 @@ import {
   isProviderSandboxNotFoundError,
   withProviderError,
   withSandboxSpan,
+  validateRemoteSandboxPathForManifest,
+  validateWorkspaceTarArchive,
   RemoteSandboxSessionBase,
   type RemoteSandboxCommandOptions,
   type RemoteSandboxCommandResult,
 } from '../shared';
+import type { PreparedManifestMount } from '../shared/manifest';
+import {
+  assertLiveMountCredentialAuthorityMatches,
+  assertLiveMountEnvironmentAuthorityMatches,
+  assertSandboxStateGenerationUnchanged,
+  captureLiveMountRuntimeAuthority,
+  captureSandboxStateGeneration,
+  captureLiveMountCredentialAuthority,
+  captureLiveMountCredentialAuthorityIfAbsent,
+  liveMountCredentialAuthorityMatches,
+  liveMountEnvironmentAuthorityMatches,
+  liveMountRuntimeAuthorityMatches,
+  recordLiveMountCredentialAuthority,
+  sanitizeMountCredentialEnvironmentForPersistence,
+  stableJsonStringify,
+  validateMountCredentialBoundaries,
+  validateMountEnvironmentCredentialBoundaries,
+  withExclusiveSandboxManifestMutation,
+} from '@openai/agents-core/sandbox/internal';
+import {
+  hasVercelS3Credentials,
+  isVercelCloudBucketMountEntry,
+  mountVercelCloudBucket,
+  unmountVercelCloudBucket,
+  validateVercelCloudBucketMountEntry,
+  VERCEL_S3_MOUNT_ENVIRONMENT_NAMES,
+  vercelS3MountRoutingEnvironment,
+  type VercelMountCommand,
+} from './mounts';
 
 const DEFAULT_VERCEL_WORKSPACE_ROOT = '/vercel/sandbox';
+const VERCEL_MOUNT_COMMAND_PATH =
+  '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+function resolveVercelOptions(
+  defaults: VercelSandboxClientOptions,
+  overrides: VercelSandboxClientOptions | undefined,
+): VercelSandboxClientOptions {
+  return { ...defaults, ...overrides };
+}
 
 type VercelSdkSandboxClass = typeof import('@vercel/sandbox').Sandbox;
 type VercelSdkSandbox = import('@vercel/sandbox').Sandbox;
 type VercelSdkCreateParams = Parameters<VercelSdkSandboxClass['create']>[0];
 type VercelSdkGetParams = Parameters<VercelSdkSandboxClass['get']>[0];
 type VercelSdkRunCommandParams = Parameters<VercelSdkSandbox['runCommand']>[0];
+
+type VercelActiveMount = {
+  logicalPath: string;
+  entry: S3Mount;
+};
 
 type VercelSandboxCreateParams = Record<string, unknown> & {
   source?:
@@ -91,6 +155,7 @@ type VercelSandboxRunCommandParams = Record<string, unknown> & {
   env?: Record<string, string>;
   sudo?: boolean;
   detached?: boolean;
+  signal?: AbortSignal;
 };
 
 type VercelSandboxClass = {
@@ -116,6 +181,9 @@ type VercelSandboxInstance = {
   runCommand(
     params: VercelSandboxRunCommandParams,
   ): Promise<VercelCommandFinishedLike>;
+  runDetachedCommand(
+    params: VercelSandboxRunCommandParams,
+  ): Promise<VercelCommandLike>;
   mkDir(path: string): Promise<void>;
   readFileToBuffer(file: {
     path: string;
@@ -135,8 +203,35 @@ type VercelSandboxInstance = {
 
 type VercelCommandFinishedLike = {
   exitCode: number | null;
-  output(stream?: 'stdout' | 'stderr' | 'both'): Promise<string>;
+  output(
+    stream?: 'stdout' | 'stderr' | 'both',
+    options?: { signal?: AbortSignal },
+  ): Promise<string>;
 };
+
+type VercelCommandLike = {
+  wait(options?: { signal?: AbortSignal }): Promise<VercelCommandFinishedLike>;
+  kill(signal?: 'SIGKILL'): Promise<void>;
+};
+
+class VercelMountOperationMutex {
+  private tail: Promise<void> = Promise.resolve();
+
+  async runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+}
 
 export type VercelWorkspacePersistence = 'tar' | 'snapshot';
 
@@ -171,6 +266,11 @@ export interface VercelSandboxClientOptions extends SandboxClientOptions {
   archiveLimits?: SandboxArchiveLimits | null;
   snapshotExpirationMs?: number;
   env?: Record<string, string>;
+  /**
+   * @deprecated Use Manifest.withInContainerMountCredentialExposureAcknowledged()
+   * with each exact Vercel mount path instead.
+   */
+  allowS3CredentialExposure?: boolean;
 }
 
 export interface VercelSandboxSessionState extends SandboxSessionState {
@@ -197,12 +297,32 @@ export interface VercelSandboxSessionState extends SandboxSessionState {
   snapshotSupported?: boolean;
 }
 
+const VERCEL_MOUNT_ROUTING_AUTHORITY = Symbol(
+  'openaiAgentsVercelMountRoutingAuthority',
+);
+
 export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandboxSessionState> {
   private sandbox: VercelSandboxInstance;
   private readonly knownDirs: Set<string>;
   private readonly pendingDirCreates = new Map<string, Promise<void>>();
   private closePromise?: Promise<void>;
   private closeCompleted = false;
+  private mountFailure?: string;
+  private readonly mountOperationMutex = new VercelMountOperationMutex();
+  /**
+   * This provider applies the remote mount simplicity boundary by fixing the
+   * mount set at creation and keeping it only in memory.
+   *
+   * Keep the lifecycle limited to create, tar detach/remount, and close. Do not
+   * add dynamic mutation, persisted mount reconstruction, credential refresh,
+   * or best-effort reconciliation without a trusted provider primitive that
+   * makes those transitions unambiguous.
+   */
+  private readonly activeMounts = new Map<string, VercelActiveMount>();
+  readonly #activeMountRoutingEnvironment = new Map<
+    string,
+    Readonly<Record<string, string>>
+  >();
   private readonly credentials: Pick<
     VercelSandboxClientOptions,
     'projectId' | 'teamId' | 'token'
@@ -231,6 +351,10 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     this.credentials = args.credentials ?? {};
     this.knownDirs = new Set();
     this.resetKnownDirs();
+    captureLiveMountCredentialAuthorityIfAbsent(
+      this.state.manifest,
+      this.state.environment,
+    );
   }
 
   override supportsPty(): boolean {
@@ -249,6 +373,10 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     return resolveManifestRoot(manifest);
   }
 
+  protected override manifestMetadataSupport() {
+    return MOUNT_MANIFEST_METADATA_SUPPORT;
+  }
+
   protected override async beforeFilesystemMutation(): Promise<void> {
     this.markWorkspaceMutated();
   }
@@ -258,11 +386,36 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     this.resetKnownDirs();
   }
 
-  protected override async beforeMaterializeEntry(): Promise<void> {
+  protected override async beforeMaterializeEntry(
+    args: MaterializeEntryArgs,
+  ): Promise<void> {
+    if (this.activeMounts.size > 0 || isMount(args.entry)) {
+      throw new SandboxUnsupportedFeatureError(
+        'VercelSandboxClient mount topology is fixed when the sandbox is created.',
+        {
+          provider: 'vercel',
+          feature: 'materializeEntry with mounts',
+        },
+      );
+    }
     this.markWorkspaceMutated();
   }
 
-  protected override async beforeApplyManifest(): Promise<void> {
+  protected override async beforeApplyManifest(
+    manifest: Manifest,
+  ): Promise<void> {
+    if (
+      this.activeMounts.size > 0 ||
+      manifest.mountTargetsForMaterialization().length > 0
+    ) {
+      throw new SandboxUnsupportedFeatureError(
+        'VercelSandboxClient mount topology is fixed when the sandbox is created.',
+        {
+          provider: 'vercel',
+          feature: 'applyManifest with mounts',
+        },
+      );
+    }
     this.markWorkspaceMutated();
   }
 
@@ -302,8 +455,47 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
   }
 
   async materializeInitialManifest(manifest: Manifest): Promise<void> {
-    this.markWorkspaceMutated();
-    await this.materializeManifestEntries(manifest);
+    const manifestSnapshot = cloneManifest(manifest);
+    await withExclusiveSandboxManifestMutation(this.state, async () => {
+      assertLiveMountCredentialAuthorityMatches(
+        this.state.manifest,
+        manifestSnapshot,
+      );
+      assertLiveMountEnvironmentAuthorityMatches(
+        this.state.manifest,
+        manifestSnapshot,
+        this.state.environment,
+      );
+      validateMountCredentialBoundaries(manifestSnapshot);
+      const preparedMounts = await this.prepareMountCandidates(
+        manifestSnapshot,
+        false,
+      );
+      this.markWorkspaceMutated();
+      await this.materializeManifestEntries(
+        cloneManifestWithoutMountEntries(manifestSnapshot),
+      );
+      try {
+        for (const preparedMount of preparedMounts) {
+          await this.mountInitialEntry(preparedMount);
+        }
+      } catch (error) {
+        const rollbackFailureCount = await this.rollbackInitialMounts();
+        const stopFailed = await this.invalidateAfterFailedInitialMount(error);
+        if (rollbackFailureCount > 0 || stopFailed) {
+          throw new SandboxMountError(
+            'VercelSandboxClient failed to apply the initial S3 mounts and clean up the sandbox.',
+            {
+              provider: 'vercel',
+              rollbackFailureCount,
+              stopFailed,
+            },
+            'mount_failed',
+          );
+        }
+        throw error;
+      }
+    });
   }
 
   async prepareWorkspaceRoot(): Promise<void> {
@@ -312,6 +504,16 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
+    this.assertSessionUsable();
+    if (this.activeMounts.size > 0) {
+      return await this.withMountsDetached(async () => {
+        return await persistRemoteWorkspaceTar({
+          providerName: 'VercelSandboxClient',
+          manifest: this.state.manifest,
+          io: this.mountTransitionArchiveIo(),
+        });
+      });
+    }
     if (this.state.workspacePersistence === 'snapshot') {
       await captureVercelSnapshot(this.state, {
         sandbox: this.sandbox,
@@ -348,6 +550,40 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
     this.markWorkspaceMutated();
+    if (this.activeMounts.size > 0) {
+      if (decodeNativeSnapshotRef(data)?.provider === 'vercel') {
+        throw new SandboxUnsupportedFeatureError(
+          'VercelSandboxClient cannot hydrate a native snapshot while S3 mounts are active.',
+          {
+            provider: 'vercel',
+            feature: 'snapshot hydration with mounts',
+          },
+        );
+      }
+      const archiveLimits =
+        options.archiveLimits === undefined
+          ? this.getArchiveLimits()
+          : options.archiveLimits;
+      validateWorkspaceTarArchive(data, {
+        allowSymlinks: false,
+        archiveLimits,
+        rejectRelPaths: [...this.activeMounts.keys()].map((mountPath) =>
+          resolveSandboxRelativePath(this.state.manifest.root, mountPath),
+        ),
+      });
+      await this.withMountsDetached(async () => {
+        await hydrateRemoteWorkspaceTar({
+          providerName: 'VercelSandboxClient',
+          manifest: this.state.manifest,
+          io: this.mountTransitionArchiveIo(),
+          data,
+          archiveLimits,
+        });
+      });
+      this.resetKnownDirs();
+      this.knownDirs.add(this.state.manifest.root);
+      return;
+    }
     const snapshotRef =
       this.state.workspacePersistence === 'snapshot'
         ? decodeNativeSnapshotRef(data)
@@ -376,6 +612,11 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
   }
 
   private async closeOnce(): Promise<void> {
+    if (this.activeMounts.size > 0) {
+      await this.closeMountedSandbox();
+      return;
+    }
+
     let snapshotError: unknown;
     let snapshotCapturedBeforeStop = false;
     if (
@@ -413,6 +654,56 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     }
   }
 
+  private async closeMountedSandbox(): Promise<void> {
+    await this.mountOperationMutex.runExclusive(async () => {
+      if (this.closeCompleted) {
+        return;
+      }
+
+      let unmountError: unknown;
+      try {
+        await this.unmountAll();
+      } catch (error) {
+        unmountError = error;
+      }
+
+      let stopError: unknown;
+      try {
+        await stopVercelSandbox(this.sandbox);
+      } catch (error) {
+        stopError = error;
+      }
+
+      if (!stopError) {
+        this.closeCompleted = true;
+        this.activeMounts.clear();
+      } else {
+        this.markMountSessionUnusable(stopError);
+      }
+
+      if (unmountError && stopError) {
+        throw new SandboxMountError(
+          'VercelSandboxClient failed to unmount S3 buckets and stop the sandbox.',
+          { provider: 'vercel', unmountFailed: true, stopFailed: true },
+          'mount_failed',
+        );
+      }
+      if (unmountError) {
+        throw new SandboxMountError(
+          'VercelSandboxClient failed to unmount one or more S3 buckets.',
+          { provider: 'vercel' },
+          'mount_failed',
+        );
+      }
+      if (stopError) {
+        throw new SandboxLifecycleError(
+          'VercelSandboxClient failed to stop the sandbox after unmounting S3 buckets.',
+          { provider: 'vercel', sandboxId: this.state.sandboxId },
+        );
+      }
+    });
+  }
+
   async shutdown(): Promise<void> {
     await this.close();
   }
@@ -421,16 +712,523 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     await this.close();
   }
 
+  private async mountInitialEntry(
+    preparedMount: PreparedManifestMount,
+  ): Promise<void> {
+    const { entry } = preparedMount;
+    if (!isVercelCloudBucketMountEntry(entry)) {
+      throw new SandboxUnsupportedFeatureError(
+        'VercelSandboxClient only supports VercelCloudBucketMountStrategy on S3 mount entries.',
+        {
+          provider: 'vercel',
+          feature: 'entry.mountStrategy',
+          mountType: entry.type,
+          strategyType: (entry as { mountStrategy?: { type?: unknown } })
+            .mountStrategy?.type,
+        },
+      );
+    }
+
+    const mountPath = preparedMount.absolutePath;
+    assertNoOverlappingMountPath(this.activeMounts.keys(), mountPath);
+    await this.assertCanonicalMountPath(mountPath);
+    this.activeMounts.set(mountPath, {
+      logicalPath: preparedMount.logicalPath,
+      entry,
+    });
+    const environment = {
+      ...(preparedMount.environment ?? this.state.environment),
+    };
+    await mountVercelCloudBucket({
+      entry,
+      mountPath,
+      runCommand: this.mountCommand,
+      environment,
+      allowAmbientCredentials:
+        preparedMount.broadCredentialExposureAcknowledged,
+      validateMountPath: async () => {
+        await this.assertCanonicalMountPath(mountPath);
+      },
+      revalidateMountAuthority: preparedMount.revalidateMountAuthority,
+    });
+    captureVercelMountRoutingAuthority(
+      this.state.manifest,
+      this.#activeMountRoutingEnvironment,
+      mountPath,
+      entry,
+      environment,
+    );
+  }
+
+  private async assertCanonicalMountPath(mountPath: string): Promise<void> {
+    const resolvedPath = await this.resolveRemotePath(mountPath, {
+      forWrite: true,
+    });
+    this.assertResolvedMountPath(mountPath, resolvedPath);
+  }
+
+  private async assertCanonicalMountPathDuringTransition(
+    mountPath: string,
+  ): Promise<void> {
+    const resolvedPath = await this.resolveRemotePathDirect(mountPath, {
+      forWrite: true,
+    });
+    this.assertResolvedMountPath(mountPath, resolvedPath);
+  }
+
+  private assertResolvedMountPath(
+    mountPath: string,
+    resolvedPath: string,
+  ): void {
+    if (resolvedPath !== mountPath) {
+      throw new SandboxMountError(
+        'VercelSandboxClient refuses an S3 mount path that resolves through a symlink.',
+        {
+          provider: 'vercel',
+          mountPath,
+          resolvedPath,
+        },
+        'mount_config_invalid',
+      );
+    }
+  }
+
+  private async rollbackInitialMounts(): Promise<number> {
+    let failureCount = 0;
+    for (const mountPath of [...this.activeMounts.keys()].reverse()) {
+      try {
+        await unmountVercelCloudBucket({
+          mountPath,
+          runCommand: this.mountCommand,
+        });
+        this.activeMounts.delete(mountPath);
+        this.#activeMountRoutingEnvironment.delete(mountPath);
+      } catch {
+        failureCount += 1;
+      }
+    }
+    return failureCount;
+  }
+
+  private assertMountSessionUsable(): void {
+    if (!this.mountFailure) {
+      return;
+    }
+    throw new SandboxLifecycleError(
+      'VercelSandboxClient cannot perform workspace operations after a failed S3 mount cleanup.',
+      {
+        provider: 'vercel',
+        sandboxId: this.state.sandboxId,
+        cause: this.mountFailure,
+      },
+    );
+  }
+
+  protected override assertSessionUsable(): void {
+    this.assertMountSessionUsable();
+    super.assertSessionUsable();
+  }
+
+  private markMountSessionUnusable(error: unknown): void {
+    void error;
+    this.mountFailure ??= 'S3 mount transition failed.';
+    markRemoteSandboxSessionStateUnsafe(this.state);
+  }
+
+  private async invalidateAfterFailedInitialMount(
+    error: unknown,
+  ): Promise<boolean> {
+    this.markMountSessionUnusable(error);
+    try {
+      await stopVercelSandbox(this.sandbox);
+      this.closeCompleted = true;
+      this.activeMounts.clear();
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Runs tar persistence while external bucket files are outside the workspace.
+   *
+   * A failed detach or remount stops the sandbox. This fail-closed boundary is
+   * deliberate: recovery logic must not guess whether a privileged remote
+   * operation completed.
+   */
+  private async withMountsDetached<T>(operation: () => Promise<T>): Promise<T> {
+    return await this.mountOperationMutex.runExclusive(async () => {
+      this.assertMountSessionUsable();
+      return await this.withMountsDetachedLocked(operation);
+    });
+  }
+
+  private async withMountsDetachedLocked<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      await this.unmountAll();
+    } catch (error) {
+      return await this.stopAfterMountTransitionFailure(
+        'detach Vercel S3 mounts',
+        error,
+      );
+    }
+
+    let value: T | undefined;
+    let operationError: unknown;
+    try {
+      value = await operation();
+    } catch (error) {
+      operationError = error;
+    }
+
+    try {
+      await this.remountAll();
+    } catch (error) {
+      return await this.stopAfterMountTransitionFailure(
+        'restore Vercel S3 mounts',
+        error,
+        operationError,
+      );
+    }
+
+    if (operationError) {
+      throw operationError;
+    }
+    return value as T;
+  }
+
+  private async unmountAll(): Promise<void> {
+    let failureCount = 0;
+    for (const mountPath of [...this.activeMounts.keys()].reverse()) {
+      try {
+        await unmountVercelCloudBucket({
+          mountPath,
+          runCommand: this.mountCommand,
+        });
+      } catch {
+        failureCount += 1;
+      }
+    }
+    if (failureCount > 0) {
+      throw new SandboxMountError(
+        'VercelSandboxClient failed to unmount one or more S3 buckets.',
+        {
+          provider: 'vercel',
+          sandboxId: this.state.sandboxId,
+          failureCount,
+        },
+        'mount_failed',
+      );
+    }
+  }
+
+  private async remountAll(): Promise<void> {
+    let trustedManifest = cloneManifest(this.state.manifest);
+    for (const activeMount of this.activeMounts.values()) {
+      trustedManifest = mergeManifestEntryDelta(
+        trustedManifest,
+        activeMount.logicalPath,
+        activeMount.entry,
+      );
+    }
+    const preparedMounts = await this.prepareMountCandidates(
+      trustedManifest,
+      true,
+    );
+    if (preparedMounts.length !== this.activeMounts.size) {
+      throw new SandboxMountError(
+        'VercelSandboxClient active S3 mount candidates changed during remount.',
+        { provider: 'vercel' },
+        'mount_config_invalid',
+      );
+    }
+    for (const preparedMount of preparedMounts) {
+      const mountPath = preparedMount.absolutePath;
+      if (
+        !this.activeMounts.has(mountPath) ||
+        !isVercelCloudBucketMountEntry(preparedMount.entry)
+      ) {
+        throw new SandboxMountError(
+          'VercelSandboxClient active S3 mount candidates changed during remount.',
+          { provider: 'vercel', mountPath },
+          'mount_config_invalid',
+        );
+      }
+      await this.assertCanonicalMountPathDuringTransition(mountPath);
+      const environment = {
+        ...(preparedMount.environment ?? this.state.environment),
+      };
+      await mountVercelCloudBucket({
+        entry: preparedMount.entry,
+        mountPath,
+        runCommand: this.mountCommand,
+        environment,
+        allowAmbientCredentials:
+          preparedMount.broadCredentialExposureAcknowledged,
+        validateMountPath: async () => {
+          await this.assertCanonicalMountPathDuringTransition(mountPath);
+        },
+        revalidateMountAuthority: preparedMount.revalidateMountAuthority,
+      });
+      this.activeMounts.set(mountPath, {
+        logicalPath: preparedMount.logicalPath,
+        entry: preparedMount.entry,
+      });
+      captureVercelMountRoutingAuthority(
+        this.state.manifest,
+        this.#activeMountRoutingEnvironment,
+        mountPath,
+        preparedMount.entry,
+        environment,
+      );
+    }
+  }
+
+  private async prepareMountCandidates(
+    manifest: Manifest,
+    duringTransition: boolean,
+  ) {
+    validateVercelMountEnvironmentCredentialExposure(
+      manifest,
+      this.state.environment,
+    );
+    const mountPaths = new Map(
+      manifest
+        .mountTargetsForMaterialization()
+        .map(({ mountPath }) => [
+          resolveSandboxRelativePath(manifest.root, mountPath),
+          mountPath,
+        ]),
+    );
+    const resolvePath = async (
+      path: string,
+      options: { forWrite?: boolean } = {},
+    ): Promise<string> => {
+      try {
+        const resolvedPath = duringTransition
+          ? await this.resolveRemotePathDirect(path, options)
+          : await this.resolveRemotePath(path, options);
+        const mountPath = mountPaths.get(path);
+        if (mountPath !== undefined) {
+          this.assertResolvedMountPath(mountPath, resolvedPath);
+        }
+        return resolvedPath;
+      } catch (error) {
+        if (!mountPaths.has(path)) {
+          throw error;
+        }
+        throw new SandboxMountError(
+          'VercelSandboxClient refuses an S3 mount path that resolves through a symlink.',
+          { provider: 'vercel', mountPath: path },
+          'mount_config_invalid',
+        );
+      }
+    };
+    return await prepareManifestMounts(manifest, resolvePath, {
+      credentialBoundaryManifest: manifest,
+      environment: this.state.environment,
+      resolveCredentialPath: async (path) =>
+        duringTransition
+          ? await this.resolveRemoteCredentialPathDirect(path)
+          : await this.resolveRemoteCredentialPath(path),
+    });
+  }
+
+  private async stopAfterMountTransitionFailure(
+    operation: string,
+    transitionError: unknown,
+    precedingError?: unknown,
+  ): Promise<never> {
+    this.markMountSessionUnusable(transitionError);
+    let stopError: unknown;
+    try {
+      await stopVercelSandbox(this.sandbox);
+    } catch (error) {
+      stopError = error;
+    }
+
+    if (stopError) {
+      throw new SandboxMountError(
+        `VercelSandboxClient failed to ${operation} and could not stop the sandbox.`,
+        {
+          provider: 'vercel',
+          stopFailed: true,
+          precedingOperationFailed: precedingError !== undefined,
+        },
+        'mount_failed',
+      );
+    }
+    this.closeCompleted = true;
+    this.activeMounts.clear();
+    throw new SandboxLifecycleError(
+      `VercelSandboxClient failed to ${operation}; the sandbox was stopped.`,
+      {
+        provider: 'vercel',
+        sandboxId: this.state.sandboxId,
+        transitionFailed: transitionError !== undefined,
+        precedingOperationFailed: precedingError !== undefined,
+      },
+    );
+  }
+
+  private readonly mountCommand: VercelMountCommand = async (
+    command,
+    args,
+    options,
+  ) => {
+    const signal = options?.timeoutMs
+      ? AbortSignal.timeout(options.timeoutMs)
+      : undefined;
+    const trackedCommand = await this.sandbox.runDetachedCommand({
+      cmd: '/usr/bin/env',
+      args: [
+        '-i',
+        `PATH=${VERCEL_MOUNT_COMMAND_PATH}`,
+        ...Object.entries(options?.env ?? {}).map(
+          ([name, value]) => `${name}=${value}`,
+        ),
+        command,
+        ...args,
+      ],
+      env: {},
+      ...(options?.sudo ? { sudo: true } : {}),
+    });
+    let result: VercelCommandFinishedLike;
+    try {
+      result = await trackedCommand.wait(signal ? { signal } : undefined);
+    } catch (error) {
+      if (!signal?.aborted) {
+        throw error;
+      }
+      try {
+        await trackedCommand.kill('SIGKILL');
+      } catch {
+        // The command may have completed between the timed-out wait and kill.
+      }
+      try {
+        await trackedCommand.wait();
+      } catch (reconciliationError) {
+        throw new UserError(
+          `VercelSandboxClient could not confirm that a timed-out mount command stopped. Timeout error: ${providerErrorMessage(error)} Reconciliation error: ${providerErrorMessage(reconciliationError)}`,
+        );
+      }
+      throw error;
+    }
+    return {
+      status: result.exitCode ?? 1,
+      stdout: await result.output('stdout', { signal }),
+      stderr: await result.output('stderr', { signal }),
+    };
+  };
+
+  private mountTransitionArchiveIo() {
+    return {
+      runCommand: async (command: string) =>
+        await this.runRemoteCommandDirect(command, {
+          kind: 'archive',
+          workdir: this.state.manifest.root,
+        }),
+      mkdir: async (path: string) => await this.ensureDir(path),
+      readFile: async (path: string) => await this.readRemoteFileDirect(path),
+      writeFile: async (path: string, content: string | Uint8Array) =>
+        await this.writeRemoteFileDirect(path, content),
+    };
+  }
+
+  private async resolveRemotePathDirect(
+    path: string,
+    options: { forWrite?: boolean } = {},
+  ): Promise<string> {
+    return await validateRemoteSandboxPathForManifest({
+      manifest: this.state.manifest,
+      path,
+      options,
+      runCommand: async (command) =>
+        await this.runRemoteCommandDirect(command, {
+          kind: 'path',
+          workdir: this.state.manifest.root,
+          environment: {},
+        }),
+    });
+  }
+
+  private async resolveRemoteCredentialPathDirect(
+    path: string,
+  ): Promise<string> {
+    return await resolveRemoteSandboxEffectivePath({
+      path,
+      runCommand: async (command) =>
+        await this.runRemoteCommandDirect(command, {
+          kind: 'path',
+          workdir: this.state.manifest.root,
+          environment: {},
+        }),
+    });
+  }
+
+  private async runWorkspaceOperation<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    this.assertMountSessionUsable();
+    if (this.activeMounts.size === 0) {
+      return await operation();
+    }
+    return await this.mountOperationMutex.runExclusive(async () => {
+      this.assertMountSessionUsable();
+      return await operation();
+    });
+  }
+
+  private async runRemoteCommandDirect(
+    command: string,
+    options: RemoteSandboxCommandOptions,
+  ): Promise<RemoteSandboxCommandResult> {
+    const result = await this.execShell(
+      command,
+      options.workdir,
+      undefined,
+      options.environment,
+    );
+    return {
+      status: result.exitCode,
+      stdout: result.output,
+      stderr: '',
+    };
+  }
+
+  private async readRemoteFileDirect(path: string): Promise<Uint8Array> {
+    const bytes = await this.sandbox.readFileToBuffer({ path });
+    if (!bytes) {
+      throw new UserError(`Sandbox path not found: ${path}`);
+    }
+    return await toUint8Array(bytes);
+  }
+
+  private async writeRemoteFileDirect(
+    path: string,
+    content: string | Uint8Array,
+  ): Promise<void> {
+    await this.sandbox.writeFiles([
+      {
+        path,
+        content,
+      },
+    ]);
+  }
+
   private async execShell(
     command: string,
     cwd: string,
     sudo: boolean | undefined,
+    environment: Record<string, string> = this.state.environment,
   ): Promise<{ exitCode: number; output: string }> {
     const result = await this.sandbox.runCommand({
       cmd: '/bin/sh',
       args: ['-lc', command],
       cwd,
-      env: this.state.environment,
+      env: environment,
       ...(sudo ? { sudo: true } : {}),
     });
     return {
@@ -678,16 +1476,15 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
     command: string,
     options: RemoteSandboxCommandOptions,
   ): Promise<RemoteSandboxCommandResult> {
-    const result = await this.execShell(command, options.workdir, undefined);
-    return {
-      status: result.exitCode,
-      stdout: result.output,
-      stderr: '',
-    };
+    return await this.runWorkspaceOperation(
+      async () => await this.runRemoteCommandDirect(command, options),
+    );
   }
 
   protected override async mkdirRemote(path: string): Promise<void> {
-    await this.ensureDir(path);
+    await this.runWorkspaceOperation(async () => {
+      await this.ensureDir(path);
+    });
   }
 
   protected override async readRemoteText(path: string): Promise<string> {
@@ -695,43 +1492,49 @@ export class VercelSandboxSession extends RemoteSandboxSessionBase<VercelSandbox
   }
 
   protected override async readRemoteFile(path: string): Promise<Uint8Array> {
-    const bytes = await this.sandbox.readFileToBuffer({ path });
-    if (!bytes) {
-      throw new UserError(`Sandbox path not found: ${path}`);
-    }
-    return await toUint8Array(bytes);
+    return await this.runWorkspaceOperation(
+      async () => await this.readRemoteFileDirect(path),
+    );
   }
 
   protected override async writeRemoteFile(
     path: string,
     content: string | Uint8Array,
   ): Promise<void> {
-    await this.sandbox.writeFiles([
-      {
-        path,
-        content,
-      },
-    ]);
+    await this.runWorkspaceOperation(async () => {
+      await this.writeRemoteFileDirect(path, content);
+    });
   }
 
   protected override async deleteRemotePath(path: string): Promise<void> {
-    const result = await this.runRemoteCommand(`rm -f -- ${shellQuote(path)}`, {
-      kind: 'manifest',
-      workdir: this.state.manifest.root,
-    });
-    if (result.status !== 0) {
-      throw new SandboxProviderError(
-        'VercelSandboxClient failed to delete path.',
+    await this.runWorkspaceOperation(async () => {
+      const result = await this.runRemoteCommandDirect(
+        `rm -f -- ${shellQuote(path)}`,
         {
-          provider: 'vercel',
-          operation: 'delete path',
-          sandboxId: this.state.sandboxId,
-          path,
-          exitCode: result.status,
-          output: result.stdout ?? '',
+          kind: 'manifest',
+          workdir: this.state.manifest.root,
         },
       );
-    }
+      if (result.status !== 0) {
+        throw new SandboxProviderError(
+          'VercelSandboxClient failed to delete path.',
+          {
+            provider: 'vercel',
+            operation: 'delete path',
+            sandboxId: this.state.sandboxId,
+            path,
+            exitCode: result.status,
+            output: result.stdout ?? '',
+          },
+        );
+      }
+    });
+  }
+
+  protected override async forceTerminateAfterFailedPrivilegedManifestTransition(): Promise<void> {
+    await stopVercelSandbox(this.sandbox);
+    this.closeCompleted = true;
+    this.activeMounts.clear();
   }
 }
 
@@ -751,22 +1554,59 @@ export class VercelSandboxClient implements SandboxClient<
     this.options = options;
   }
 
+  resolveTrustedManifestForResume(
+    manifest: Manifest,
+    options?: VercelSandboxClientOptions,
+  ): Manifest {
+    const resolvedOptions = resolveVercelOptions(this.options, options);
+    return withReleasedVercelS3CredentialExposureCompatibility(
+      resolveManifestRoot(manifest),
+      resolvedOptions.allowS3CredentialExposure === true,
+    );
+  }
+
   async create(
     args?: SandboxClientCreateArgs<VercelSandboxClientOptions> | Manifest,
     manifestOptions?: VercelSandboxClientOptions,
   ): Promise<VercelSandboxSession> {
-    const createArgs = normalizeSandboxClientCreateArgs(args, manifestOptions);
+    const requestedOptions =
+      args instanceof Manifest ? manifestOptions : args?.options;
+    const resolvedOptions = resolveVercelOptions(
+      this.options,
+      requestedOptions,
+    );
+    const requestedManifest = cloneManifest(
+      args instanceof Manifest ? args : (args?.manifest ?? new Manifest()),
+    );
+    const compatibilityManifest =
+      withReleasedVercelS3CredentialExposureCompatibility(
+        requestedManifest,
+        resolvedOptions.allowS3CredentialExposure === true,
+      );
+    const createArgs = normalizeSandboxClientCreateArgs(
+      args instanceof Manifest
+        ? compatibilityManifest
+        : { ...(args ?? {}), manifest: compatibilityManifest },
+      manifestOptions,
+    );
     assertCoreSnapshotUnsupported('VercelSandboxClient', createArgs.snapshot);
-    const manifest = createArgs.manifest;
-    const resolvedOptions = {
-      ...this.options,
-      ...createArgs.options,
-    };
-    const resolvedManifest = resolveManifestRoot(manifest);
+    const resolvedManifest = resolveManifestRoot(createArgs.manifest);
     assertSandboxManifestMetadataSupported(
       'VercelSandboxClient',
       resolvedManifest,
+      MOUNT_MANIFEST_METADATA_SUPPORT,
     );
+    assertVercelMountManifest(resolvedManifest);
+    const environment = await materializeEnvironment(
+      resolvedManifest,
+      resolvedOptions.env,
+    );
+    validateVercelMountEnvironmentCredentialExposure(
+      resolvedManifest,
+      environment,
+    );
+    captureLiveMountCredentialAuthority(resolvedManifest, environment);
+    const persistentManifest = sanitizeVercelMountManifest(resolvedManifest);
 
     return await withSandboxSpan(
       'sandbox.start',
@@ -775,10 +1615,6 @@ export class VercelSandboxClient implements SandboxClient<
       },
       async () => {
         const Sandbox = await loadVercelSandboxClass();
-        const environment = await materializeEnvironment(
-          resolvedManifest,
-          resolvedOptions.env,
-        );
         const credentials = resolveVercelCredentials(
           createArgs.options ?? {},
           this.options,
@@ -819,7 +1655,7 @@ export class VercelSandboxClient implements SandboxClient<
           concurrencyLimits: createArgs.concurrencyLimits,
           archiveLimits: createArgs.archiveLimits,
           state: {
-            manifest: resolvedManifest,
+            manifest: persistentManifest,
             sandboxId: sandbox.sandboxId,
             authenticationMode: credentials.token ? 'explicit' : 'sdk',
             ...credentials,
@@ -841,6 +1677,9 @@ export class VercelSandboxClient implements SandboxClient<
           await session.prepareWorkspaceRoot();
           await session.materializeInitialManifest(resolvedManifest);
         } catch (error) {
+          if (isRemoteSandboxSessionStateUnsafe(session.state)) {
+            throw error;
+          }
           try {
             await stopVercelSandbox(sandbox);
           } catch (stopError) {
@@ -859,9 +1698,19 @@ export class VercelSandboxClient implements SandboxClient<
     state: VercelSandboxSessionState,
     options?: SandboxSessionSerializationOptions,
   ): Promise<Record<string, unknown>> {
+    const stateGeneration = captureSandboxStateGeneration(state);
+    const liveManifest = state.manifest;
+    const sanitizedMountEnvironment =
+      sanitizeMountCredentialEnvironmentForPersistence(state);
+    const sanitizedManifest = sanitizeVercelMountManifest(
+      sanitizedMountEnvironment.manifest,
+    );
+    recordLiveMountCredentialAuthority(sanitizedManifest, liveManifest);
+    state.manifest = sanitizedManifest;
     const credentials = selectVercelSessionCredentials(state, this.options);
     applyVercelCredentials(state, credentials);
     if (
+      !hasVercelMounts(state.manifest) &&
       state.workspacePersistence === 'snapshot' &&
       state.snapshotSupported !== false &&
       state.snapshotSandboxId !== state.sandboxId &&
@@ -873,42 +1722,101 @@ export class VercelSandboxClient implements SandboxClient<
         },
       });
     }
-    return serializeRemoteSandboxSessionState(state);
+    const serialized = serializeRemoteSandboxSessionState(
+      {
+        ...state,
+        environment: sanitizedMountEnvironment.environment,
+      },
+      state,
+    );
+    assertSandboxStateGenerationUnchanged(state, stateGeneration);
+    return serialized;
   }
 
   canPersistOwnedSessionState(state: VercelSandboxSessionState): boolean {
     return (
+      !hasVercelMounts(state.manifest) &&
       state.workspacePersistence === 'snapshot' &&
       state.snapshotSupported !== false
     );
   }
 
-  canReusePreservedOwnedSession(state: VercelSandboxSessionState): boolean {
+  canReusePreservedOwnedSession(
+    state: VercelSandboxSessionState,
+    options: SandboxPreservedSessionReuseOptions<VercelSandboxClientOptions> = {},
+  ): Promise<boolean> | boolean {
+    if (isRemoteSandboxSessionStateUnsafe(state)) {
+      return false;
+    }
+    if (hasVercelMounts(state.manifest)) {
+      return this.canReuseMountedSession(state, options);
+    }
     return (
       state.workspacePersistence !== 'snapshot' ||
       state.snapshotSupported === false
     );
   }
 
+  private async canReuseMountedSession(
+    state: VercelSandboxSessionState,
+    options: SandboxPreservedSessionReuseOptions<VercelSandboxClientOptions>,
+  ): Promise<boolean> {
+    if (!options.trustedManifest) {
+      return false;
+    }
+    const resolvedOptions = resolveVercelOptions(
+      this.options,
+      options.clientOptions,
+    );
+    const trustedManifest = withReleasedVercelS3CredentialExposureCompatibility(
+      resolveManifestRoot(options.trustedManifest),
+      resolvedOptions.allowS3CredentialExposure === true,
+    );
+    const trustedEnvironment = await materializeEnvironment(
+      trustedManifest,
+      resolvedOptions.env,
+    );
+    validateVercelMountEnvironmentCredentialExposure(
+      trustedManifest,
+      trustedEnvironment,
+    );
+    return (
+      liveMountCredentialAuthorityMatches(state.manifest, trustedManifest) &&
+      liveMountEnvironmentAuthorityMatches(
+        state.manifest,
+        trustedManifest,
+        trustedEnvironment,
+      ) &&
+      vercelMountRoutingAuthorityMatches(
+        state.manifest,
+        trustedManifest,
+        trustedEnvironment,
+      )
+    );
+  }
+
   async deserializeSessionState(
     state: Record<string, unknown>,
   ): Promise<VercelSandboxSessionState> {
-    const baseState = deserializeRemoteSandboxSessionStateValues(
+    const baseState = await rehydrateRemoteSandboxSessionStateValues(
       state,
       this.options.env,
     );
     const manifest = resolveManifestRoot(baseState.manifest);
-    assertSandboxManifestMetadataSupported('VercelSandboxClient', manifest);
+    assertSandboxManifestMetadataSupported(
+      'VercelSandboxClient',
+      manifest,
+      MOUNT_MANIFEST_METADATA_SUPPORT,
+    );
     const deserializedState: VercelSandboxSessionState = {
       ...state,
       ...baseState,
-      manifest,
+      manifest: sanitizeVercelMountManifest(manifest),
       sandboxId: readString(state, 'sandboxId'),
       authenticationMode: readVercelAuthenticationMode(state),
       workspacePersistence:
         (state.workspacePersistence as
-          | VercelWorkspacePersistence
-          | undefined) ?? 'tar',
+          VercelWorkspacePersistence | undefined) ?? 'tar',
       projectId: readOptionalString(state, 'projectId'),
       teamId: readOptionalString(state, 'teamId'),
       token: readOptionalString(state, 'token'),
@@ -935,6 +1843,18 @@ export class VercelSandboxClient implements SandboxClient<
   async resume(
     state: VercelSandboxSessionState,
   ): Promise<VercelSandboxSession> {
+    assertRemoteSandboxSessionStateCanResume(state);
+    if (hasVercelMounts(state.manifest)) {
+      // This is an intentional lifecycle boundary, not a missing restore path.
+      // A fresh create supplies trusted credentials and mount configuration.
+      throw new SandboxUnsupportedFeatureError(
+        'VercelSandboxClient does not resume sessions that contain S3 mounts. Create a fresh sandbox with the trusted mount manifest instead.',
+        {
+          provider: 'vercel',
+          feature: 'resume with mounts',
+        },
+      );
+    }
     const Sandbox = await loadVercelSandboxClass();
     const credentials = selectVercelSessionCredentials(state, this.options);
     const resumeFromSnapshot = hasFreshVercelSnapshot(state);
@@ -1069,6 +1989,13 @@ function adaptVercelSandbox(sandbox: VercelSdkSandbox): VercelSandboxInstance {
       adaptVercelCommandFinished(
         await sandbox.runCommand(params as VercelSdkRunCommandParams),
       ),
+    runDetachedCommand: async (params) =>
+      adaptVercelCommand(
+        await sandbox.runCommand({
+          ...(params as VercelSdkRunCommandParams),
+          detached: true,
+        }),
+      ),
     mkDir: async (path) => await sandbox.mkDir(path),
     readFileToBuffer: async (file) => await sandbox.readFileToBuffer(file),
     writeFiles: async (files) => await sandbox.writeFiles(files),
@@ -1096,8 +2023,180 @@ function adaptVercelCommandFinished(
 ): VercelCommandFinishedLike {
   return {
     exitCode: command.exitCode,
-    output: async (stream) => await command.output(stream),
+    output: async (stream, options) => await command.output(stream, options),
   };
+}
+
+function adaptVercelCommand(
+  command: import('@vercel/sandbox').Command,
+): VercelCommandLike {
+  return {
+    wait: async (options) =>
+      adaptVercelCommandFinished(await command.wait(options)),
+    kill: async (signal) => await command.kill(signal),
+  };
+}
+
+function withReleasedVercelS3CredentialExposureCompatibility(
+  manifest: Manifest,
+  allowS3CredentialExposure: boolean,
+): Manifest {
+  if (!allowS3CredentialExposure) {
+    return manifest;
+  }
+  const credentialedMountPaths = manifest
+    .mountTargetsForMaterialization()
+    .filter(
+      ({ entry }) =>
+        isVercelCloudBucketMountEntry(entry) && hasVercelS3Credentials(entry),
+    )
+    .map(({ mountPath }) => mountPath);
+  return credentialedMountPaths.length > 0
+    ? manifest.withInContainerMountCredentialExposureAcknowledged(
+        ...credentialedMountPaths,
+      )
+    : manifest;
+}
+
+function assertVercelMountManifest(manifest: Manifest): void {
+  const mountPaths: string[] = [];
+  for (const {
+    entry,
+    mountPath,
+  } of manifest.mountTargetsForMaterialization()) {
+    validateVercelCloudBucketMountEntry(entry);
+    const absoluteMountPath = resolveSandboxAbsolutePath(
+      manifest.root,
+      mountPath,
+    );
+    const relativeMountPath = resolveSandboxRelativePath(
+      manifest.root,
+      absoluteMountPath,
+    );
+    if (!relativeMountPath) {
+      throw new SandboxMountError(
+        'VercelSandboxClient does not support mounting an S3 bucket at the workspace root.',
+        {
+          provider: 'vercel',
+          mountPath: absoluteMountPath,
+          root: manifest.root,
+        },
+        'mount_config_invalid',
+      );
+    }
+    assertNoOverlappingMountPath(mountPaths, absoluteMountPath);
+    mountPaths.push(absoluteMountPath);
+  }
+}
+
+function sanitizeVercelMountManifest(manifest: Manifest): Manifest {
+  const sanitized = cloneManifestWithRoot(manifest, manifest.root);
+  const mountTargets = sanitized.mountTargetsForMaterialization();
+  for (const { entry } of mountTargets) {
+    if (entry.type !== 's3_mount') {
+      continue;
+    }
+    delete entry.accessKeyId;
+    delete entry.secretAccessKey;
+    delete entry.sessionToken;
+    // Persist topology only for exclusion and rejection checks. It is never
+    // authoritative input for remounting a resumed session.
+    entry.ephemeral = true;
+  }
+  if (mountTargets.length > 0) {
+    for (const name of VERCEL_S3_MOUNT_ENVIRONMENT_NAMES) {
+      const environment = sanitized.environment[name];
+      if (environment) {
+        sanitized.environment[name] = new Environment({
+          ...environment.init(),
+          ephemeral: true,
+        });
+      }
+    }
+  }
+  recordLiveMountCredentialAuthority(sanitized, manifest);
+  return sanitized;
+}
+
+function hasVercelMounts(manifest: Manifest): boolean {
+  return manifest.mountTargetsForMaterialization().length > 0;
+}
+
+function captureVercelMountRoutingAuthority(
+  manifest: Manifest,
+  activeRoutingEnvironment: Map<string, Readonly<Record<string, string>>>,
+  mountPath: string,
+  entry: S3Mount,
+  environment: Record<string, string>,
+): void {
+  activeRoutingEnvironment.set(
+    mountPath,
+    vercelS3MountRoutingEnvironment(entry, environment),
+  );
+  captureLiveMountRuntimeAuthority(
+    manifest,
+    VERCEL_MOUNT_ROUTING_AUTHORITY,
+    stableJsonStringify(
+      [...activeRoutingEnvironment]
+        .map(([path, routingEnvironment]) => ({
+          path,
+          environment: routingEnvironment,
+        }))
+        .sort(({ path: left }, { path: right }) => left.localeCompare(right)),
+    ),
+  );
+}
+
+function vercelMountRoutingAuthorityMatches(
+  liveManifest: Manifest,
+  trustedManifest: Manifest,
+  trustedEnvironment: Record<string, string>,
+): boolean {
+  const trustedSignature = stableJsonStringify(
+    trustedManifest
+      .mountTargetsForMaterialization()
+      .filter(({ entry }) => isVercelCloudBucketMountEntry(entry))
+      .map(({ absolutePath, entry }) => ({
+        path: absolutePath,
+        environment: vercelS3MountRoutingEnvironment(entry, trustedEnvironment),
+      }))
+      .sort(({ path: left }, { path: right }) => left.localeCompare(right)),
+  );
+  return liveMountRuntimeAuthorityMatches(
+    liveManifest,
+    VERCEL_MOUNT_ROUTING_AUTHORITY,
+    trustedSignature,
+  );
+}
+
+function validateVercelMountEnvironmentCredentialExposure(
+  manifest: Manifest,
+  environment: Record<string, string>,
+): void {
+  validateMountEnvironmentCredentialBoundaries(manifest, environment);
+}
+
+function assertNoOverlappingMountPath(
+  existingMountPaths: Iterable<string>,
+  mountPath: string,
+): void {
+  for (const existingPath of existingMountPaths) {
+    if (
+      existingPath === mountPath ||
+      existingPath.startsWith(`${mountPath}/`) ||
+      mountPath.startsWith(`${existingPath}/`)
+    ) {
+      throw new SandboxMountError(
+        'VercelSandboxClient does not support overlapping S3 mount paths.',
+        {
+          provider: 'vercel',
+          mountPath,
+          existingMountPath: existingPath,
+        },
+        'mount_config_invalid',
+      );
+    }
+  }
 }
 
 function resolveManifestRoot(manifest: Manifest): Manifest {
@@ -1109,7 +2208,7 @@ function resolveManifestRoot(manifest: Manifest): Manifest {
     manifest.root === DEFAULT_VERCEL_WORKSPACE_ROOT ||
     manifest.root.startsWith(`${DEFAULT_VERCEL_WORKSPACE_ROOT}/`)
   ) {
-    return manifest;
+    return cloneManifestWithRoot(manifest, manifest.root);
   }
 
   throw new UserError(

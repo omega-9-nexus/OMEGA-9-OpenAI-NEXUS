@@ -1,12 +1,13 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   DockerSandboxClient,
   inContainerMountStrategy,
   Manifest,
+  NoopSnapshotSpec,
 } from '../../src/sandbox/local';
 
 const ONE_BY_ONE_PNG = Uint8Array.from(
@@ -16,7 +17,8 @@ const ONE_BY_ONE_PNG = Uint8Array.from(
   ),
 );
 
-const DOCKER_TEST_IMAGE = 'busybox:1.36';
+// Match the client's default image, including its GNU filesystem utilities.
+const DOCKER_TEST_IMAGE = 'python:3.14-slim';
 const DOCKER_CLI_TIMEOUT_MS = 30_000;
 const DOCKER_TEST_TIMEOUT_MS = 180_000;
 const ACTIVE_PROCESS_POLL_MS = 50;
@@ -27,14 +29,6 @@ const itIfDocker = dockerAvailable ? it : it.skip;
 describe('DockerSandboxClient', () => {
   let rootDir: string;
   const cleanupContainerIds = new Set<string>();
-
-  beforeAll(() => {
-    if (!dockerAvailable) {
-      console.warn(
-        'Skipping Docker sandbox tests because Docker is unavailable.',
-      );
-    }
-  });
 
   afterEach(async () => {
     for (const containerId of cleanupContainerIds) {
@@ -47,8 +41,8 @@ describe('DockerSandboxClient', () => {
     }
   });
 
-  itIfDocker(
-    'applies in-container command mounts inside Docker',
+  it(
+    'rejects custom command mount credential exposure before Docker side effects',
     async () => {
       rootDir = await mkdtemp(
         join(tmpdir(), 'agents-core-docker-sandbox-test-'),
@@ -57,52 +51,24 @@ describe('DockerSandboxClient', () => {
         workspaceBaseDir: rootDir,
         image: DOCKER_TEST_IMAGE,
       });
-      const session = await client.create(
-        new Manifest({
-          entries: {
-            mounted: {
-              type: 'mount',
-              source: 'memory://initial',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'fuse',
-                  command:
-                    'printf initial > "$OPENAI_AGENTS_MOUNT_PATH/marker.txt"',
-                },
-              }),
+      await expect(
+        client.create(
+          new Manifest({
+            entries: {
+              mounted: {
+                type: 'mount',
+                source: 'memory://initial',
+                mountStrategy: inContainerMountStrategy({
+                  pattern: {
+                    type: 'fuse',
+                    command: 'custom-mount',
+                  },
+                }),
+              },
             },
-          },
-        }),
-      );
-      cleanupContainerIds.add(session.state.containerId);
-
-      const initialOutput = await session.execCommand({
-        cmd: 'cat mounted/marker.txt',
-      });
-      expect(initialOutput).toContain('initial');
-
-      await session.applyManifest(
-        new Manifest({
-          entries: {
-            applied: {
-              type: 'mount',
-              source: 'memory://applied',
-              mountStrategy: inContainerMountStrategy({
-                pattern: {
-                  type: 'fuse',
-                  command:
-                    'printf applied > "$OPENAI_AGENTS_MOUNT_PATH/marker.txt"',
-                },
-              }),
-            },
-          },
-        }),
-      );
-
-      const appliedOutput = await session.execCommand({
-        cmd: 'cat applied/marker.txt',
-      });
-      expect(appliedOutput).toContain('applied');
+          }).withInContainerMountCredentialExposureAcknowledged('mounted'),
+        ),
+      ).rejects.toThrow(/SDK-supported strategy/u);
     },
     DOCKER_TEST_TIMEOUT_MS,
   );
@@ -242,6 +208,107 @@ describe('DockerSandboxClient', () => {
         baseDir: rootDir,
       });
       expect(restoredOutput).toContain('after');
+    },
+    DOCKER_TEST_TIMEOUT_MS,
+  );
+
+  itIfDocker(
+    'keeps application environment separate from file helpers',
+    async () => {
+      rootDir = await mkdtemp(
+        join(tmpdir(), 'agents-core-docker-environment-test-'),
+      );
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+        image: DOCKER_TEST_IMAGE,
+      });
+      const session = await client.create(
+        new Manifest({
+          environment: {
+            PATH: '/application-only/bin',
+            APP_MODE: 'application',
+          },
+          entries: { 'note.txt': { type: 'file', content: 'before\n' } },
+        }),
+      );
+      cleanupContainerIds.add(session.state.containerId);
+      try {
+        expect(
+          await session.execCommand({
+            cmd: 'printf "%s:%s\\n" "$PATH" "$APP_MODE"',
+            login: false,
+          }),
+        ).toContain('/application-only/bin:application');
+        expect(
+          Buffer.from(await session.readFile({ path: 'note.txt' })).toString(),
+        ).toBe('before\n');
+        await session.createEditor().updateFile({
+          type: 'update_file',
+          path: 'note.txt',
+          moveTo: 'moved.txt',
+          diff: '@@\n-before\n+after\n',
+        });
+        expect(await session.pathExists('note.txt')).toBe(false);
+        expect(
+          Buffer.from(await session.readFile({ path: 'moved.txt' })).toString(),
+        ).toBe('after\n');
+        await session.applyManifest(
+          new Manifest({ environment: { APP_MODE: 'updated' } }),
+        );
+        expect(
+          await session.runDockerMountCommand(
+            '/usr/bin/printenv APP_MODE',
+            'inspect mount environment',
+          ),
+        ).toBe('updated\n');
+        await session
+          .createEditor()
+          .deleteFile({ type: 'delete_file', path: 'moved.txt' });
+        expect(await session.listDir({ path: '.' })).toEqual([]);
+      } finally {
+        await session.close();
+        cleanupContainerIds.delete(session.state.containerId);
+      }
+    },
+    DOCKER_TEST_TIMEOUT_MS,
+  );
+
+  itIfDocker(
+    'reuses a running container when bind mount authority is unchanged',
+    async () => {
+      rootDir = await mkdtemp(
+        join(tmpdir(), 'agents-core-docker-sandbox-test-'),
+      );
+      const sharedPath = join(rootDir, 'shared');
+      await mkdir(sharedPath);
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+        image: DOCKER_TEST_IMAGE,
+        snapshot: new NoopSnapshotSpec(),
+      });
+      const session = await client.create(
+        new Manifest({
+          extraPathGrants: [{ path: sharedPath, readOnly: true }],
+        }),
+      );
+      cleanupContainerIds.add(session.state.containerId);
+      await session.execCommand({
+        cmd: 'printf retained > /tmp/container-only-state',
+      });
+      const serialized = await client.serializeSessionState(session.state);
+
+      const resumed = await client.resume(
+        await client.deserializeSessionState(
+          JSON.parse(JSON.stringify(serialized)) as Record<string, unknown>,
+        ),
+      );
+
+      expect(resumed.state.containerId).toBe(session.state.containerId);
+      expect(
+        await resumed.execCommand({
+          cmd: 'cat /tmp/container-only-state',
+        }),
+      ).toContain('retained');
     },
     DOCKER_TEST_TIMEOUT_MS,
   );

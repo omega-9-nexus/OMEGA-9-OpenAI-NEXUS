@@ -2,13 +2,13 @@
   "name": "@openai/agents-core",
   "repository": "https://github.com/openai/openai-agents-js",
   "homepage": "https://openai.github.io/openai-agents-js/",
-  "version": "0.13.3",
+  "version": "0.18.0",
   "description": "The OpenAI Agents SDK is a lightweight yet powerful framework for building multi-agent workflows.",
   "author": "OpenAI <support@openai.com>",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "prebuild": "tsx ../../scripts/embedMeta.ts",
+    "prebuild": "node ../../scripts/embedMeta.mts",
     "build": "tsc",
     "build-check": "tsc --noEmit -p ./tsconfig.test.json",
     "dist:check": "tsc --noEmit -p ./tsconfig.dist-check.json"
@@ -23,6 +23,11 @@
       "types": "./dist/model.d.ts",
       "require": "./dist/model.js",
       "import": "./dist/model.mjs"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "require": "./dist/testing/index.js",
+      "import": "./dist/testing/index.mjs"
     },
     "./utils": {
       "types": "./dist/utils/index.d.ts",
@@ -65,6 +70,11 @@
       "import": "./dist/types/index.mjs"
     },
     "./_shims": {
+      "react-native": {
+        "types": "./dist/shims/shims-react-native.d.ts",
+        "require": "./dist/shims/shims-react-native.js",
+        "import": "./dist/shims/shims-react-native.mjs"
+      },
       "workerd": {
         "types": "./dist/shims/shims-workerd.d.ts",
         "require": "./dist/shims/shims-workerd.js",
@@ -85,6 +95,11 @@
       "import": "./dist/shims/shims.mjs"
     },
     "./_shims/config": {
+      "react-native": {
+        "types": "./dist/shims/config-browser.d.ts",
+        "require": "./dist/shims/config-browser.js",
+        "import": "./dist/shims/config-browser.mjs"
+      },
       "workerd": {
         "types": "./dist/shims/config-workerd.d.ts",
         "require": "./dist/shims/config-workerd.js",
@@ -113,11 +128,12 @@
   ],
   "license": "MIT",
   "optionalDependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0"
+    "@modelcontextprotocol/client": "^2.0.0"
   },
   "dependencies": {
-    "debug": "^4.4.0",
-    "openai": "^6.46.0"
+    "@standard-schema/spec": "^1.1.0",
+    "debug": "^4.4.3",
+    "openai": "^7.2.0"
   },
   "peerDependencies": {
     "zod": "^4.0.0"
@@ -131,6 +147,9 @@
     "*": {
       "model": [
         "dist/model.d.ts"
+      ],
+      "testing": [
+        "dist/testing/index.d.ts"
       ],
       "utils": [
         "dist/utils/index.d.ts"
@@ -165,8 +184,8 @@
     }
   },
   "devDependencies": {
-    "@types/debug": "^4.1.12",
-    "zod": "^4.0.0"
+    "@types/debug": "^4.1.13",
+    "zod": "^4.2.0"
   },
   "files": [
     "dist"
