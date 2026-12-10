@@ -113,14 +113,14 @@
   ],
   "license": "MIT",
   "optionalDependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0"
+    "@modelcontextprotocol/sdk": "^1.32.0"
   },
   "dependencies": {
     "debug": "^4.4.0",
     "openai": "^6.46.0"
   },
   "peerDependencies": {
-    "zod": "^4.0.0"
+    "zod": "^4.6.6"
   },
   "peerDependenciesMeta": {
     "zod": {
@@ -166,7 +166,7 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.12",
-    "zod": "^4.0.0"
+    "zod": "^4.6.6"
   },
   "files": [
     "dist"

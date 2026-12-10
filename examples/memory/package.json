@@ -4,7 +4,7 @@
   "dependencies": {
     "@openai/agents": "workspace:*",
     "@prisma/client": "^6.18.0",
-    "zod": "^4.0.0"
+    "zod": "^4.6.6"
   },
   "scripts": {
     "build-check": "tsc --noEmit",
